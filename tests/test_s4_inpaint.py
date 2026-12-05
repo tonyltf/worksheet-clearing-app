@@ -51,6 +51,19 @@ def test_refine_mask_thresholds_and_dilates() -> None:
     assert int(np.count_nonzero(dilated_2)) > int(np.count_nonzero(dilated_1))
 
 
+def test_refine_mask_hysteresis_connects_weak_stroke_without_isolated_fp() -> None:
+    prob = np.zeros((64, 64), dtype=np.uint8)
+    # Strong handwriting core touching a weaker stroke extension (above 0.55 * 0.45 ~= 63)
+    prob[20:24, 20:24] = 200
+    prob[20:24, 24:34] = 85
+    # Isolated weak region NOT touching any strong pixel must remain suppressed
+    prob[45:49, 45:52] = 85
+
+    refined = refine_mask(prob, threshold=0.45, dilation_iterations=0, use_hysteresis=True)
+    assert refined[22, 30] == 255
+    assert refined[47, 48] == 0
+
+
 def test_line_continuity_opencv_fallback_meets_psnr_and_ssim() -> None:
     clean, annotated, (x1, y1, x2, y2) = _make_underline_crossing_fixture()
     prob_mask = segment_handwriting(annotated, tile_size=512, overlap=64, threshold=0.45)

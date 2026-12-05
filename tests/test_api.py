@@ -118,3 +118,20 @@ def test_two_page_batch_upload_and_pdf_png_artifacts(
         assert export_resp.status_code == 200
         assert export_resp.headers["content-type"] == "image/png"
         assert export_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Verify post-upload sensitivity & mode re-tuning via /reprocess
+        reproc_resp = client.post(
+            f"/api/v1/jobs/{job_id}/reprocess",
+            json={"sensitivity": 0.30, "mode": "bw_print"},
+        )
+        assert reproc_resp.status_code == 202
+        reproc_done = _wait_for_completion(client, job_id)
+        assert reproc_done["status"] == "completed"
+        assert reproc_done["revision"] == 2
+        assert reproc_done["sensitivity"] == 0.30
+        assert reproc_done["mode"] == "bw_print"
+        assert "?v=2" in reproc_done["results"][0]["cleaned_url"]
+
+        clean_v2 = client.get(reproc_done["results"][0]["cleaned_url"])
+        assert clean_v2.status_code == 200
+        assert clean_v2.content[:8] == b"\x89PNG\r\n\x1a\n"

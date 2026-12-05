@@ -728,12 +728,110 @@ body {
   padding: 0.65rem 1rem;
 }
 
+.touchup-subcontrols {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  padding: 0.55rem 1rem;
+}
+
 .touchup-brush-group {
   display: flex;
   align-items: center;
   gap: 0.75rem;
   font-size: 0.84rem;
   font-weight: 500;
+}
+
+.ink-swatch-group {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.swatch-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  margin-right: 0.15rem;
+}
+
+.ink-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--bg-paper);
+  box-shadow: 0 0 0 1px var(--border-strong);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.ink-swatch.active {
+  transform: scale(1.12);
+  box-shadow: 0 0 0 2px var(--accent-vermilion);
+}
+
+.text-stamp-input-group {
+  flex: 1;
+  min-width: 210px;
+}
+
+.text-input {
+  width: 100%;
+  padding: 0.42rem 0.7rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-paper);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 0.86rem;
+}
+
+.text-input:focus {
+  outline: 2px solid var(--accent-vermilion-soft);
+  border-color: var(--accent-vermilion);
+}
+
+.tool-hint,
+.retune-hint {
+  font-size: 0.76rem;
+  color: var(--ink-muted);
+}
+
+.btn-compact {
+  padding: 0.42rem 0.85rem;
+  font-size: 0.82rem;
+}
+
+/* Post-upload re-tuning strip */
+.retune-bar {
+  padding: 0.85rem 1.4rem;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-paper);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.retune-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1.4rem;
+}
+
+.retune-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
 }
 
 .canvas-frame {
@@ -754,6 +852,10 @@ body {
   height: auto;
   cursor: crosshair;
   touch-action: none;
+}
+
+.touchup-canvas.cursor-text {
+  cursor: text;
 }
 
 .stroke-counter {

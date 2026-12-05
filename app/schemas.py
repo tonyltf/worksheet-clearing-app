@@ -28,6 +28,14 @@ class JobCreateResponse(BaseModel):
     page_count: int = Field(..., ge=1)
 
 
+class JobReprocessRequest(BaseModel):
+    """Request body for re-tuning sensitivity or output mode on an already-processed job."""
+
+    sensitivity: float = Field(..., ge=0.1, le=0.9)
+    mode: OutputMode | None = None
+    output_format: OutputFormat | None = None
+
+
 class JobStatusResponse(BaseModel):
     """Detailed status and generated artifact URLs for a processing job."""
 
@@ -41,6 +49,7 @@ class JobStatusResponse(BaseModel):
     output_format: OutputFormat = "png"
     fit_a4: bool = False
     page_count: int = Field(default=0, ge=0)
+    revision: int = Field(default=1, ge=1)
     results: list[PageResult] = Field(default_factory=list)
     pdf_url: str | None = None
     error: str | None = None
@@ -59,14 +68,27 @@ class JobRecord(BaseModel):
     output_format: OutputFormat = "png"
     fit_a4: bool = False
     margin_mm: float = 15.0
+    revision: int = 1
     input_files: list[str] = Field(default_factory=list)
     results: list[PageResult] = Field(default_factory=list)
     pdf_filename: str | None = None
     error: str | None = None
 
     def to_status_response(self, api_prefix: str = "/api/v1") -> JobStatusResponse:
+        suffix = f"?v={self.revision}" if self.revision > 1 else ""
+        results_versioned = [
+            PageResult(
+                page=res.page,
+                original_url=f"{res.original_url.split('?')[0]}{suffix}",
+                mask_url=f"{res.mask_url.split('?')[0]}{suffix}",
+                cleaned_url=f"{res.cleaned_url.split('?')[0]}{suffix}",
+            )
+            for res in self.results
+        ]
         pdf_url = (
-            f"{api_prefix}/jobs/{self.job_id}/files/{self.pdf_filename}" if self.pdf_filename else None
+            f"{api_prefix}/jobs/{self.job_id}/files/{self.pdf_filename}{suffix}"
+            if self.pdf_filename
+            else None
         )
         return JobStatusResponse(
             job_id=self.job_id,
@@ -79,7 +101,8 @@ class JobRecord(BaseModel):
             output_format=self.output_format,
             fit_a4=self.fit_a4,
             page_count=len(self.input_files),
-            results=self.results,
+            revision=self.revision,
+            results=results_versioned,
             pdf_url=pdf_url,
             error=self.error,
         )

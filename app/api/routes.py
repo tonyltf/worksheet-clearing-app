@@ -14,9 +14,16 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from app.config import Settings, get_settings
 from app.pipeline.s1_dewarp import load_image_with_exif
 from app.pipeline.s5_postprocess import export_pdf_bytes, export_png_bytes, fit_to_a4_canvas
-from app.schemas import JobCreateResponse, JobRecord, JobStatusResponse, OutputFormat, OutputMode
+from app.schemas import (
+    JobCreateResponse,
+    JobRecord,
+    JobReprocessRequest,
+    JobStatusResponse,
+    OutputFormat,
+    OutputMode,
+)
 from app.storage import JobStorage
-from app.worker.tasks import enqueue_job
+from app.worker.tasks import enqueue_job, enqueue_reprocess_job
 
 router = APIRouter(tags=["jobs"])
 
@@ -156,6 +163,52 @@ def get_job_status(
     record = storage.get_job(job_id)
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    return record.to_status_response(api_prefix=settings.api_prefix)
+
+
+@router.post(
+    "/jobs/{job_id}/reprocess",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=JobStatusResponse,
+)
+def reprocess_existing_job(
+    job_id: str,
+    payload: JobReprocessRequest,
+    settings: Settings = Depends(get_settings),
+) -> JobStatusResponse:
+    """Re-apply sensitivity and/or output mode on a completed job without re-uploading.
+
+    Reuses cached Stage 2 normalized pages and Stage 3 probability masks so only
+    Stage 4 (mask dilation + LaMa inpainting) and Stage 5 (post-processing) re-run.
+    """
+    storage = JobStorage(settings)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if record.status in ("queued", "processing"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Job is currently processing; wait for completion before reprocessing.",
+        )
+
+    record.status = "processing"
+    record.stage = "inpainting"
+    record.progress = 58
+    record.sensitivity = payload.sensitivity
+    if payload.mode is not None:
+        record.mode = payload.mode
+    if payload.output_format is not None:
+        record.output_format = payload.output_format
+    record.error = None
+    storage.save_job(record)
+
+    enqueue_reprocess_job(
+        job_id=job_id,
+        sensitivity=payload.sensitivity,
+        mode=payload.mode,
+        output_format=payload.output_format,
+        settings=settings,
+    )
     return record.to_status_response(api_prefix=settings.api_prefix)
 
 

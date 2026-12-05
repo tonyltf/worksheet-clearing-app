@@ -26,9 +26,16 @@ export interface JobStatusResponse {
   output_format: OutputFormat;
   fit_a4: boolean;
   page_count: number;
+  revision: number;
   results: PageResult[];
   pdf_url: string | null;
   error: string | null;
+}
+
+export interface ReprocessJobOptions {
+  sensitivity: number;
+  mode?: OutputMode;
+  outputFormat?: OutputFormat;
 }
 
 export interface HealthResponse {
@@ -72,6 +79,26 @@ export async function createClearingJob(options: CreateJobOptions): Promise<JobC
   if (!res.ok) {
     const detail = await res.text();
     throw new Error(`Upload failed (${res.status}): ${detail}`);
+  }
+  return res.json();
+}
+
+export async function reprocessClearingJob(
+  jobId: string,
+  options: ReprocessJobOptions,
+): Promise<JobStatusResponse> {
+  const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/reprocess`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sensitivity: options.sensitivity,
+      mode: options.mode,
+      output_format: options.outputFormat,
+    }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Reprocess failed (${res.status}): ${detail}`);
   }
   return res.json();
 }

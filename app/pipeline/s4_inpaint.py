@@ -21,10 +21,14 @@ def refine_mask(
     threshold: float = 0.45,
     dilation_iterations: int = 2,
     min_component_area: int | None = None,
+    use_hysteresis: bool = True,
 ) -> np.ndarray:
-    """Threshold Stage 3 probability map, clean isolated noise specks, and dilate with 3x3 ellipse.
+    """Threshold Stage 3 probability map with hysteresis stroke completion and 3x3 dilation.
 
-    Captures faint pencil/ink halos around segmented handwriting strokes prior to inpainting.
+    Uses dual-threshold hysteresis so partially detected handwritten strokes (e.g. thick
+    pencil or Chinese characters whose core exceeds ``threshold`` while adjacent edges sit
+    around ``0.55 * threshold``) are fully enclosed without adding isolated false positives
+    on printed text.
     """
     if prob_mask.dtype != np.uint8:
         raise ValueError(f"Expected uint8 probability mask, got {prob_mask.dtype}")
@@ -35,11 +39,25 @@ def refine_mask(
     if dilation_iterations < 0:
         raise ValueError("dilation_iterations must be >= 0")
 
-    cutoff = int(round(threshold * 255.0))
-    binary = np.where(prob_mask >= cutoff, 255, 0).astype(np.uint8)
+    high_cutoff = int(round(threshold * 255.0))
+    strong = prob_mask >= high_cutoff
 
-    if not np.any(binary):
-        return np.ascontiguousarray(binary, dtype=np.uint8)
+    if not np.any(strong):
+        return np.zeros_like(prob_mask, dtype=np.uint8)
+
+    if use_hysteresis:
+        low_cutoff = int(round(max(0.12, threshold * 0.55) * 255.0))
+        weak_u8 = (prob_mask >= low_cutoff).astype(np.uint8)
+        num_w, labels_w = cv2.connectedComponents(weak_u8, connectivity=8)
+        if num_w > 1:
+            # Keep only weak components that contain at least one confident strong pixel
+            seed_labels = np.unique(labels_w[strong])
+            seed_labels = seed_labels[seed_labels > 0]
+            binary = (np.isin(labels_w, seed_labels)).astype(np.uint8) * 255
+        else:
+            binary = strong.astype(np.uint8) * 255
+    else:
+        binary = strong.astype(np.uint8) * 255
 
     # On full-page scans (>= 500k px), drop isolated sub-12px noise specks so empty margins
     # don't waste LaMa inference passes or erase punctuation dots.

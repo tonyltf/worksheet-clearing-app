@@ -4,6 +4,7 @@ import {
   exportCanvasToA4,
   fetchHealth,
   fetchJobStatus,
+  reprocessClearingJob,
   type HealthResponse,
   type JobStatusResponse,
   type OutputFormat,
@@ -35,6 +36,11 @@ export function App() {
   const [autoDewarp, setAutoDewarp] = useState<boolean>(true);
   const [outputFormat, setOutputFormat] = useState<OutputFormat>('png');
 
+  // Post-upload fine-tuning controls
+  const [tuneSensitivity, setTuneSensitivity] = useState<number>(0.45);
+  const [tuneMode, setTuneMode] = useState<OutputMode>('color_clean');
+  const [reprocessing, setReprocessing] = useState<boolean>(false);
+
   const [job, setJob] = useState<JobStatusResponse | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [exporting, setExporting] = useState<boolean>(false);
@@ -60,10 +66,16 @@ export function App() {
       try {
         const updated = await fetchJobStatus(job.job_id);
         setJob(updated);
-        if (updated.status === 'failed') {
+        if (updated.status === 'completed') {
+          setReprocessing(false);
+          setTuneSensitivity(updated.sensitivity);
+          setTuneMode(updated.mode);
+        } else if (updated.status === 'failed') {
+          setReprocessing(false);
           setError(updated.error || 'Processing failed.');
         }
       } catch (err) {
+        setReprocessing(false);
         setError(err instanceof Error ? err.message : 'Lost connection while polling job.');
       }
     }, 350);
@@ -78,6 +90,8 @@ export function App() {
     setActivePageIndex(0);
     setViewerTab('compare');
     setTouchupStrokes(0);
+    setTuneSensitivity(sensitivity);
+    setTuneMode(mode);
 
     try {
       const created = await createClearingJob({
@@ -98,6 +112,7 @@ export function App() {
         output_format: outputFormat,
         fit_a4: false,
         page_count: created.page_count,
+        revision: 1,
         results: [],
         pdf_url: null,
         error: null,
@@ -109,6 +124,24 @@ export function App() {
     }
   };
 
+  const handleReprocess = async () => {
+    if (!job || reprocessing) return;
+    setError(null);
+    setReprocessing(true);
+    setTouchupStrokes(0);
+
+    try {
+      const updated = await reprocessClearingJob(job.job_id, {
+        sensitivity: tuneSensitivity,
+        mode: tuneMode,
+      });
+      setJob(updated);
+    } catch (err) {
+      setReprocessing(false);
+      setError(err instanceof Error ? err.message : 'Failed to re-apply settings.');
+    }
+  };
+
   const handleReset = () => {
     setJob(null);
     setFiles([]);
@@ -116,9 +149,13 @@ export function App() {
     setActivePageIndex(0);
     setViewerTab('compare');
     setTouchupStrokes(0);
+    setReprocessing(false);
   };
 
   const activePage = job?.results[activePageIndex] ?? null;
+  const tuneDirty =
+    job !== null &&
+    (Math.abs(tuneSensitivity - job.sensitivity) > 0.001 || tuneMode !== job.mode);
 
   const handleExportA4 = async (format: OutputFormat) => {
     if (!job || !activePage) return;
@@ -126,15 +163,12 @@ export function App() {
     setError(null);
 
     try {
-      // If user applied manual brush touch-ups on HTML5 Canvas, export directly from the canvas
-      if (viewerTab === 'touchup' && touchupRef.current && touchupStrokes > 0) {
+      // Export directly from TouchupCanvas whenever user made manual edits (eraser, restore, pen, text)
+      if (touchupRef.current && touchupStrokes > 0) {
         const canvasBlob = await touchupRef.current.exportBlob();
         if (canvasBlob) {
           const a4Blob = await exportCanvasToA4(canvasBlob, format, 15);
-          triggerDownload(
-            a4Blob,
-            `worksheet_p${activePage.page}_a4.${format}`,
-          );
+          triggerDownload(a4Blob, `worksheet_p${activePage.page}_a4.${format}`);
           return;
         }
       }
@@ -336,7 +370,7 @@ export function App() {
                     className={viewerTab === 'touchup' ? 'active' : ''}
                     onClick={() => setViewerTab('touchup')}
                   >
-                    Manual Brush Touch-Up
+                    Manual Touch-Up &amp; Draw
                   </button>
                 </div>
 
@@ -362,33 +396,100 @@ export function App() {
 
               <div className="viewer-toolbar-right">
                 <span className="export-meta">
-                  Mode: {job.mode} · Sensitivity: {job.sensitivity.toFixed(2)}
+                  Rev {job.revision} · {job.mode} · Threshold {job.sensitivity.toFixed(2)}
                 </span>
               </div>
             </div>
 
+            {/* Post-upload fine-tuning bar: skips Stages 1-3 and re-runs Stages 4-5 */}
+            <div className="retune-bar" id="post-upload-retune-bar">
+              <div className="retune-controls">
+                <div className="retune-field">
+                  <label htmlFor="retune-sensitivity-slider" className="control-label">
+                    <span>Adjust Sensitivity</span>
+                    <span className="mono-value" id="retune-sensitivity-value">
+                      {tuneSensitivity.toFixed(2)}
+                    </span>
+                  </label>
+                  <input
+                    id="retune-sensitivity-slider"
+                    className="range-input"
+                    type="range"
+                    min={0.1}
+                    max={0.9}
+                    step={0.05}
+                    value={tuneSensitivity}
+                    onChange={(e) => setTuneSensitivity(Number(e.target.value))}
+                  />
+                  <span className="retune-hint">Lower = erase more · Higher = keep more</span>
+                </div>
+
+                <div className="retune-field">
+                  <span className="control-label">Mode</span>
+                  <div className="segmented" role="group" aria-label="Reprocess output mode">
+                    <button
+                      id="retune-mode-color"
+                      type="button"
+                      className={tuneMode === 'color_clean' ? 'active' : ''}
+                      onClick={() => setTuneMode('color_clean')}
+                    >
+                      Color Clean
+                    </button>
+                    <button
+                      id="retune-mode-bw"
+                      type="button"
+                      className={tuneMode === 'bw_print' ? 'active' : ''}
+                      onClick={() => setTuneMode('bw_print')}
+                    >
+                      B&amp;W Print
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                id="reprocess-job-btn"
+                type="button"
+                className="btn btn-primary btn-compact"
+                disabled={!tuneDirty || reprocessing}
+                onClick={handleReprocess}
+              >
+                {reprocessing ? 'Re-applying…' : 'Re-apply Changes'}
+              </button>
+            </div>
+
             <div className="viewer-stage">
-              {viewerTab === 'compare' ? (
+              {viewerTab === 'compare' && (
                 <CompareSlider
                   originalUrl={activePage.original_url}
                   cleanedUrl={activePage.cleaned_url}
                   maskUrl={activePage.mask_url}
                   pageNumber={activePage.page}
                 />
-              ) : (
+              )}
+
+              {/* Keep TouchupCanvas mounted while switching tabs so manual edits are preserved */}
+              <div
+                style={{
+                  width: '100%',
+                  display: viewerTab === 'touchup' ? 'flex' : 'none',
+                  justifyContent: 'center',
+                }}
+              >
                 <TouchupCanvas
                   ref={touchupRef}
                   cleanedUrl={activePage.cleaned_url}
+                  originalUrl={activePage.original_url}
                   pageNumber={activePage.page}
                   onModifiedChange={setTouchupStrokes}
                 />
-              )}
+              </div>
             </div>
 
             <div className="export-bar">
               <div className="export-meta">
                 A4 Print Layout · 2480×3508 px (300 DPI) · 15mm margins
-                {touchupStrokes > 0 ? ` · ${touchupStrokes} manual brush edits included` : ''}
+                {touchupStrokes > 0 ? ` · ${touchupStrokes} manual canvas edits included` : ''}
               </div>
               <div className="export-actions">
                 <a
