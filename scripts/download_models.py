@@ -9,10 +9,15 @@ import urllib.request
 from pathlib import Path
 
 MODELS = {
+    "segment": {
+        "filename": "segment_isnet.onnx",
+        "url": "https://huggingface.co/guoguo27/handwriting-segmenter/resolve/main/finetuned_e.onnx",
+        "description": "4-class IS-Net handwriting segmentation ONNX weights (Apache-2.0, ~168 MB)",
+    },
     "lama": {
         "filename": "lama_fp32.onnx",
         "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
-        "description": "LaMa big-lama 512x512 ONNX inpainting weights (~208 MB)",
+        "description": "LaMa big-lama 512x512 ONNX inpainting weights (~198 MB)",
     },
 }
 

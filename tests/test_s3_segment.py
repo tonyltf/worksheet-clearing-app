@@ -99,3 +99,38 @@ def test_blending_window_symmetry() -> None:
     assert float(win[0, 0]) > 0.0
     assert np.allclose(win, win[::-1, :], atol=1e-5)
     assert np.allclose(win, win[:, ::-1], atol=1e-5)
+
+
+def test_isnet_onnx_segments_handwriting_and_preserves_printed_text(
+    synthetic_worksheet_bundle: dict[str, object],
+) -> None:
+    from pathlib import Path
+
+    from app.pipeline.s3_segment import OnnxSegmentationBackend
+
+    model_path = Path(__file__).resolve().parent.parent / "models" / "segment_isnet.onnx"
+    if not model_path.exists():
+        pytest.skip("models/segment_isnet.onnx not downloaded")
+
+    shadowed = synthetic_worksheet_bundle["shadowed"]
+    gt_mask = synthetic_worksheet_bundle["gt_mask"]
+    regions = synthetic_worksheet_bundle["regions"]
+    assert isinstance(shadowed, np.ndarray)
+    assert isinstance(gt_mask, np.ndarray)
+    assert isinstance(regions, dict)
+
+    normalized = normalize_illumination(shadowed)
+    backend = OnnxSegmentationBackend(model_path, device="cpu")
+    prob_mask = segment_handwriting(normalized, tile_size=512, overlap=64, backend=backend)
+
+    assert prob_mask.shape == normalized.shape[:2]
+    assert prob_mask.dtype == np.uint8
+    assert prob_mask.ndim == 2
+
+    # Handwritten strokes should be strongly detected while printed text remains preserved
+    gt_pixels = prob_mask[gt_mask > 0]
+    assert float((gt_pixels >= 115).mean()) > 0.70
+
+    px1, py1, px2, py2 = regions["printed_text"]
+    printed_crop = prob_mask[py1:py2, px1:px2]
+    assert float((printed_crop >= 115).mean()) < 0.05

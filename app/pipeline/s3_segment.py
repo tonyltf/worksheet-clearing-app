@@ -1,4 +1,4 @@
-"""Stage 3: Tile-based semantic handwriting segmentation (ONNX / PyTorch / Heuristic backends)."""
+"""Stage 3: Tile-based semantic handwriting segmentation (IS-Net ONNX / PyTorch / Heuristic)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,44 @@ from typing import Literal
 
 import cv2
 import numpy as np
+
+
+def _detect_chromatic_pen_strokes(tile_bgr: np.ndarray) -> np.ndarray:
+    """Estimate smooth probability [0, 1] for thin colored pen/grading strokes (red, blue, green).
+
+    Protects large solid colored illustrations/headers via morphological opening so colored
+    diagrams remain intact per Color-Mode Preservation constraints.
+    """
+    lab = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+
+    a_ch = lab[:, :, 1] - 128.0
+    b_ch = lab[:, :, 2] - 128.0
+    chroma = np.hypot(a_ch, b_ch)
+
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+
+    raw_color = np.clip((chroma - 9.0) / 24.0, 0.0, 1.0)
+    ink_visibility = np.clip(((255.0 - val) + 0.55 * sat) / 100.0, 0.0, 1.0)
+    color_response = raw_color * ink_visibility
+
+    # Distinguish large solid colored diagram fills (> ~23px wide) from thin/medium pen strokes
+    solid_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))
+    solid_mask = cv2.morphologyEx(
+        (color_response > 0.25).astype(np.uint8),
+        cv2.MORPH_OPEN,
+        solid_kernel,
+    )
+    if np.any(solid_mask):
+        solid_mask = cv2.dilate(
+            solid_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            iterations=1,
+        )
+        color_response = color_response * (1.0 - solid_mask.astype(np.float32))
+
+    return np.clip(color_response, 0.0, 1.0).astype(np.float32)
 
 
 class SegmentationBackend(ABC):
@@ -29,13 +67,21 @@ class SegmentationBackend(ABC):
 
 
 class OnnxSegmentationBackend(SegmentationBackend):
-    """ONNX Runtime inference backend for IS-Net / DeepLabv3+ / U-Net de-handwriting weights."""
+    """ONNX Runtime inference backend for IS-Net / DeepLabv3+ / U-Net de-handwriting weights.
+
+    Supports both:
+    - 4-class IS-Net (``guoguo27/handwriting-segmenter`` fine-tuned from
+      ``Inoob/DIS-Handwriting-Remover``): input ``rgb/255 - 0.5``, logits ``[N, 4, H, W]``
+      with classes ``{0: bg, 1: printed, 2: handwriting, 3: overlap}`` -> ``p[2] + p[3]``.
+    - Standard 1-class / 2-class binary segmentation ONNX models.
+    """
 
     def __init__(
         self,
         model_path: str | Path,
         device: Literal["cpu", "cuda"] = "cpu",
-        normalize_imagenet: bool = False,
+        normalize_mode: Literal["auto", "isnet", "zero_one", "imagenet"] = "auto",
+        fuse_chromatic_pen: bool = True,
     ) -> None:
         import onnxruntime as ort
 
@@ -49,13 +95,26 @@ class OnnxSegmentationBackend(SegmentationBackend):
         else:
             providers = ["CPUExecutionProvider"]
 
-        self.session = ort.InferenceSession(str(self.model_path), providers=providers)
+        sess_opts = ort.SessionOptions()
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self.session = ort.InferenceSession(
+            str(self.model_path), sess_options=sess_opts, providers=providers
+        )
         self.input_meta = self.session.get_inputs()[0]
+        self.output_meta = self.session.get_outputs()[0]
         self.input_name = self.input_meta.name
-        self.output_name = self.session.get_outputs()[0].name
-        self.normalize_imagenet = normalize_imagenet
+        self.output_name = self.output_meta.name
+        self.fuse_chromatic_pen = fuse_chromatic_pen
 
-        # Determine whether the ONNX model expects a fixed spatial size
+        # Auto-detect IS-Net normalization (pixel/255 - 0.5)
+        if normalize_mode == "auto":
+            is_isnet_name = "isnet" in self.model_path.name.lower() or self.output_name == "logits"
+            self.normalize_mode: Literal["isnet", "zero_one", "imagenet"] = (
+                "isnet" if is_isnet_name else "zero_one"
+            )
+        else:
+            self.normalize_mode = normalize_mode
+
         shape = self.input_meta.shape
         self.fixed_h = shape[2] if len(shape) == 4 and isinstance(shape[2], int) else None
         self.fixed_w = shape[3] if len(shape) == 4 and isinstance(shape[3], int) else None
@@ -70,37 +129,49 @@ class OnnxSegmentationBackend(SegmentationBackend):
             inp_rgb = rgb
 
         tensor = inp_rgb.astype(np.float32) / 255.0
-        if self.normalize_imagenet:
+        if self.normalize_mode == "isnet":
+            tensor = tensor - 0.5
+        elif self.normalize_mode == "imagenet":
             mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
             std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
             tensor = (tensor - mean) / std
 
-        # HWC -> NCHW
         tensor = np.transpose(tensor, (2, 0, 1))[np.newaxis, ...].astype(np.float32)
         raw_out = self.session.run([self.output_name], {self.input_name: tensor})[0]
 
-        # Normalize output shape to (H, W)
         prob = np.asarray(raw_out, dtype=np.float32)
         if prob.ndim == 4:
-            if prob.shape[1] == 1:
+            num_classes = prob.shape[1]
+            if num_classes == 4:
+                # 4-class IS-Net: {0: bg, 1: printed, 2: handwriting, 3: handwriting-over-print}
+                logits = prob[0]
+                logits = logits - np.max(logits, axis=0, keepdims=True)
+                exp_l = np.exp(logits)
+                softmax = exp_l / np.maximum(np.sum(exp_l, axis=0, keepdims=True), 1e-6)
+                prob = softmax[2] + softmax[3]
+            elif num_classes == 1:
                 prob = prob[0, 0]
+                if float(prob.min()) < -0.05 or float(prob.max()) > 1.05:
+                    prob = 1.0 / (1.0 + np.exp(-np.clip(prob, -20.0, 20.0)))
             else:
-                # Multi-class logits: softmax foreground class 1
                 logits = prob[0]
                 logits = logits - np.max(logits, axis=0, keepdims=True)
                 exp_l = np.exp(logits)
                 prob = exp_l[1] / np.maximum(np.sum(exp_l, axis=0), 1e-6)
         elif prob.ndim == 3:
             prob = prob[0]
-
-        # If model outputs raw logits outside [0, 1], apply sigmoid
-        if float(prob.min()) < -0.05 or float(prob.max()) > 1.05:
-            prob = 1.0 / (1.0 + np.exp(-np.clip(prob, -20.0, 20.0)))
+            if float(prob.min()) < -0.05 or float(prob.max()) > 1.05:
+                prob = 1.0 / (1.0 + np.exp(-np.clip(prob, -20.0, 20.0)))
 
         prob = np.clip(prob, 0.0, 1.0)
         if prob.shape != (orig_h, orig_w):
             prob = cv2.resize(prob, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-        return prob.astype(np.float32)
+
+        if self.fuse_chromatic_pen:
+            color_prob = _detect_chromatic_pen_strokes(tile_bgr)
+            prob = np.maximum(prob, color_prob)
+
+        return np.clip(prob, 0.0, 1.0).astype(np.float32)
 
 
 class TorchSegmentationBackend(SegmentationBackend):
@@ -127,7 +198,13 @@ class TorchSegmentationBackend(SegmentationBackend):
             if isinstance(out, (tuple, list)):
                 out = out[0]
             if out.ndim == 4:
-                out = out[:, 0] if out.shape[1] == 1 else torch.softmax(out, dim=1)[:, 1]
+                if out.shape[1] == 4:
+                    probs = torch.softmax(out, dim=1)
+                    out = probs[:, 2] + probs[:, 3]
+                elif out.shape[1] == 1:
+                    out = out[:, 0]
+                else:
+                    out = torch.softmax(out, dim=1)[:, 1]
             if float(out.min()) < -0.05 or float(out.max()) > 1.05:
                 out = torch.sigmoid(out)
             prob = out.squeeze(0).detach().cpu().numpy().astype(np.float32)
@@ -135,64 +212,30 @@ class TorchSegmentationBackend(SegmentationBackend):
 
 
 class HeuristicHandwritingBackend(SegmentationBackend):
-    """Chromatic & stroke-width handwriting detector for CPU/weightless operation.
+    """Chromatic & stroke-width handwriting detector fallback when neural weights are absent.
 
     Separates colored pen/grading strokes (red, blue, green, magenta) and medium-gray
     graphite pencil strokes from black printed text, horizontal/vertical printed lines,
     and large solid colored illustrations/diagrams without global binary thresholding.
     """
 
-    def __init__(self, max_stroke_width: int = 23) -> None:
-        self.solid_region_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (max_stroke_width, max_stroke_width)
-        )
+    def __init__(self) -> None:
         self.halo_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.horiz_line_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (31, 1))
         self.vert_line_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 31))
 
     def predict_tile(self, tile_bgr: np.ndarray) -> np.ndarray:
+        color_prob = _detect_chromatic_pen_strokes(tile_bgr)
+
         lab = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-        hsv = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
-
         l_ch = lab[:, :, 0]
-        a_ch = lab[:, :, 1] - 128.0
-        b_ch = lab[:, :, 2] - 128.0
-        chroma = np.hypot(a_ch, b_ch)
+        chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
-        sat = hsv[:, :, 1]
-        val = hsv[:, :, 2]
-
-        # 1. Colored ink (red teacher marks, blue/green/purple pen)
-        # Soft chroma activation in [0, 1]
-        raw_color = np.clip((chroma - 10.0) / 28.0, 0.0, 1.0)
-        # Suppress very faint paper cast while keeping vivid pen strokes
-        ink_visibility = np.clip(((255.0 - val) + 0.55 * sat) / 110.0, 0.0, 1.0)
-        color_response = raw_color * ink_visibility
-
-        # Distinguish large solid colored diagram fills / banners from thin-medium pen strokes.
-        # Opening with a large disk isolates regions thicker than ~23 px (illustrations/headers).
-        solid_color_mask = cv2.morphologyEx(
-            (color_response > 0.25).astype(np.uint8),
-            cv2.MORPH_OPEN,
-            self.solid_region_kernel,
-        )
-        if np.any(solid_color_mask):
-            solid_color_mask = cv2.dilate(
-                solid_color_mask,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
-                iterations=1,
-            )
-            color_prob = color_response * (1.0 - solid_color_mask.astype(np.float32))
-        else:
-            color_prob = color_response
-
-        # 2. Graphite / gray pencil handwriting (neutral chroma, intermediate lightness)
+        # Graphite / gray pencil handwriting (neutral chroma, intermediate lightness)
         neutral_mask = chroma < 14.0
-        # Crisp black printed ink cores (printed fonts, dark answer underlines, tables)
         printed_dark_core = ((l_ch < 75.0) & neutral_mask).astype(np.uint8)
         printed_protected = cv2.dilate(printed_dark_core, self.halo_kernel, iterations=1)
 
-        # Also protect straight printed horizontal/vertical lines (including lighter gray grids)
         neutral_ink = ((l_ch < 218.0) & neutral_mask).astype(np.uint8)
         horiz_lines = cv2.morphologyEx(neutral_ink, cv2.MORPH_OPEN, self.horiz_line_kernel)
         vert_lines = cv2.morphologyEx(neutral_ink, cv2.MORPH_OPEN, self.vert_line_kernel)
@@ -202,7 +245,6 @@ class HeuristicHandwritingBackend(SegmentationBackend):
             iterations=1,
         )
 
-        # Smooth triangular response centered on graphite pencil luminance (~145 in OpenCV LAB L)
         low_ramp = np.clip((l_ch - 75.0) / 35.0, 0.0, 1.0)
         high_ramp = np.clip((222.0 - l_ch) / 35.0, 0.0, 1.0)
         pencil_prob = (
@@ -213,8 +255,6 @@ class HeuristicHandwritingBackend(SegmentationBackend):
             * (1.0 - straight_lines.astype(np.float32))
             * 0.85
         )
-
-        # Avoid flagging tiny single-pixel compression noise in graphite pass
         pencil_prob = (
             cv2.medianBlur((pencil_prob * 255.0).astype(np.uint8), 3).astype(np.float32) / 255.0
         )
@@ -232,25 +272,46 @@ def create_blending_window(tile_size: int, overlap: int) -> np.ndarray:
 
     weights_1d = np.ones(tile_size, dtype=np.float32)
     if overlap > 0:
-        # Half-Hann cosine taper over the overlap margin, floored at 0.05 for outer border stability
         ramp = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, overlap, dtype=np.float32)))
         ramp = 0.05 + 0.95 * ramp
         weights_1d[:overlap] = ramp
         weights_1d[-overlap:] = ramp[::-1]
 
-    window_2d = np.outer(weights_1d, weights_1d).astype(np.float32)
-    return window_2d
+    return np.outer(weights_1d, weights_1d).astype(np.float32)
 
 
-def compute_tile_starts(padded_dim: int, tile_size: int, overlap: int) -> list[int]:
-    """Compute overlapping tile start positions covering [0, padded_dim) without gaps."""
-    if padded_dim <= tile_size:
+def compute_tile_starts(dim: int, tile_size: int, overlap: int) -> list[int]:
+    """Compute minimal overlapping tile start positions covering [0, dim) without gaps."""
+    if dim <= tile_size:
         return [0]
     stride = tile_size - overlap
-    starts = list(range(0, padded_dim - tile_size + 1, stride))
-    if starts[-1] != padded_dim - tile_size:
-        starts.append(padded_dim - tile_size)
+    starts = list(range(0, dim - tile_size + 1, stride))
+    if starts[-1] != dim - tile_size:
+        starts.append(dim - tile_size)
     return starts
+
+
+def pad_to_min_tile_size(image: np.ndarray, tile_size: int) -> tuple[np.ndarray, tuple[int, int]]:
+    """Pad image only if smaller than tile_size so every tile has exact (tile_size, tile_size)."""
+    height, width = image.shape[:2]
+    pad_bottom = max(0, tile_size - height)
+    pad_right = max(0, tile_size - width)
+
+    if pad_bottom == 0 and pad_right == 0:
+        return image, (height, width)
+
+    border_mode = (
+        cv2.BORDER_REFLECT_101 if pad_bottom < height and pad_right < width else cv2.BORDER_REPLICATE
+    )
+    padded = cv2.copyMakeBorder(
+        image,
+        top=0,
+        bottom=pad_bottom,
+        left=0,
+        right=pad_right,
+        borderType=border_mode,
+    )
+    return padded, (height, width)
 
 
 def pad_to_tile_multiple(image: np.ndarray, tile_size: int) -> tuple[np.ndarray, tuple[int, int]]:
@@ -307,24 +368,9 @@ def segment_handwriting(
 ) -> np.ndarray:
     """Run native-resolution overlapping tiled handwriting segmentation.
 
-    Never downscales the full image. Pads to multiples of ``tile_size`` (512 or 1024 px),
-    slices with ``overlap`` (64 px) and Hann blending weights, and stitches back to exact
-    original ``(H, W)`` dimensions.
-
-    Args:
-        image: Stage 2 normalized BGR uint8 image ``(H, W, 3)``.
-        tile_size: Tile size in pixels (default 512; e.g. 512 or 1024).
-        overlap: Overlap between adjacent tiles in pixels (default 64).
-        threshold: Sensitivity threshold in ``[0.1, 0.9]`` (default 0.45). Used when
-            ``return_binary=True`` and validated for downstream Stage 4.
-        backend: Optional pre-initialized ``SegmentationBackend``.
-        model_path: Optional path to ``.onnx`` or ``.pth`` weights.
-        device: Inference device (``"cpu"`` or ``"cuda"``).
-        return_binary: If True, returns thresholded binary mask (0 or 255); otherwise returns
-            a continuous single-channel probability mask (0-255, uint8).
-
-    Returns:
-        Single-channel uint8 array of shape ``(H, W)``.
+    Never downscales the full image. Slices into overlapping ``tile_size`` tiles
+    (512 or 1024 px, ``overlap = 64`` px) with Hann blending weights and stitches back
+    to exact original ``(H, W)`` dimensions.
     """
     if image.dtype != np.uint8:
         raise ValueError(f"Expected uint8 image, got {image.dtype}")
@@ -334,27 +380,39 @@ def segment_handwriting(
         raise ValueError(f"threshold must be within [0.1, 0.9], got {threshold}")
 
     active_backend = backend or load_segmentation_backend(model_path=model_path, device=device)
-    padded, (orig_h, orig_w) = pad_to_tile_multiple(image, tile_size=tile_size)
+
+    # For dynamic-input IS-Net on high-res pages (>= 1200 px), use 1024px tiles when the
+    # caller left default 512px so the network sees broader page layout context with fewer tiles.
+    effective_tile = tile_size
+    if (
+        isinstance(active_backend, OnnxSegmentationBackend)
+        and active_backend.fixed_h is None
+        and tile_size == 512
+        and min(image.shape[:2]) >= 1024
+    ):
+        effective_tile = 1024
+
+    padded, (orig_h, orig_w) = pad_to_min_tile_size(image, tile_size=effective_tile)
     pad_h, pad_w = padded.shape[:2]
 
-    window = create_blending_window(tile_size=tile_size, overlap=overlap)
+    window = create_blending_window(tile_size=effective_tile, overlap=overlap)
     prob_accum = np.zeros((pad_h, pad_w), dtype=np.float32)
     weight_accum = np.zeros((pad_h, pad_w), dtype=np.float32)
 
-    y_starts = compute_tile_starts(pad_h, tile_size, overlap)
-    x_starts = compute_tile_starts(pad_w, tile_size, overlap)
+    y_starts = compute_tile_starts(pad_h, effective_tile, overlap)
+    x_starts = compute_tile_starts(pad_w, effective_tile, overlap)
 
     for y in y_starts:
         for x in x_starts:
-            tile = padded[y : y + tile_size, x : x + tile_size]
+            tile = padded[y : y + effective_tile, x : x + effective_tile]
             tile_prob = active_backend.predict_tile(tile)
-            if tile_prob.shape != (tile_size, tile_size):
+            if tile_prob.shape != (effective_tile, effective_tile):
                 raise RuntimeError(
                     f"Segmentation backend returned shape {tile_prob.shape}, "
-                    f"expected {(tile_size, tile_size)}"
+                    f"expected {(effective_tile, effective_tile)}"
                 )
-            prob_accum[y : y + tile_size, x : x + tile_size] += tile_prob * window
-            weight_accum[y : y + tile_size, x : x + tile_size] += window
+            prob_accum[y : y + effective_tile, x : x + effective_tile] += tile_prob * window
+            weight_accum[y : y + effective_tile, x : x + effective_tile] += window
 
     stitched = prob_accum / np.maximum(weight_accum, 1e-6)
     cropped = np.clip(stitched[:orig_h, :orig_w], 0.0, 1.0)

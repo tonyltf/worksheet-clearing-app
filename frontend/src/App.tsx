@@ -177,7 +177,7 @@ export function App() {
             <div className="engine-status" id="engine-status-pill">
               <span className={`status-dot ${health ? '' : 'offline'}`} />
               {health
-                ? `${health.lama_model_loaded ? 'LaMa ONNX' : 'CV Fallback'} · ${health.device.toUpperCase()}`
+                ? `${health.segment_model_loaded ? 'IS-Net' : 'Heuristic'} + ${health.lama_model_loaded ? 'LaMa ONNX' : 'CV'} · ${health.device.toUpperCase()}`
                 : 'Connecting…'}
             </div>
             {job && (

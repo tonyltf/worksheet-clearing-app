@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     tile_size: int = Field(default=512, ge=256, le=2048)
     tile_overlap: int = Field(default=64, ge=16, le=256)
     default_sensitivity: float = Field(default=0.45, ge=0.1, le=0.9)
-    dilation_iterations: int = Field(default=1, ge=1, le=3)
+    dilation_iterations: int = Field(default=2, ge=1, le=4)
     inpaint_backend: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto"
 
     # Upload & export limits
@@ -51,7 +51,7 @@ class Settings(BaseSettings):
         """Return explicit or auto-discovered segmentation model weights if present."""
         if self.segment_model_path and self.segment_model_path.exists():
             return self.segment_model_path
-        for name in ("segment.onnx", "isnet.onnx", "isnet.pth", "deeplabv3.onnx"):
+        for name in ("segment_isnet.onnx", "segment.onnx", "isnet.onnx", "isnet.pth", "deeplabv3.onnx"):
             candidate = self.models_dir / name
             if candidate.exists():
                 return candidate
