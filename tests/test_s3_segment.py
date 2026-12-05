@@ -1,0 +1,101 @@
+"""Isolated unit tests for Stage 3: Tile-based semantic handwriting segmentation."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from app.pipeline.s2_illumination import normalize_illumination
+from app.pipeline.s3_segment import (
+    SegmentationBackend,
+    create_blending_window,
+    segment_handwriting,
+)
+
+
+class _RecordingBackend(SegmentationBackend):
+    """Test backend that records every tile shape and returns a smooth constant field."""
+
+    def __init__(self, fill_value: float = 0.6) -> None:
+        self.fill_value = fill_value
+        self.seen_shapes: list[tuple[int, int, int]] = []
+
+    def predict_tile(self, tile_bgr: np.ndarray) -> np.ndarray:
+        self.seen_shapes.append(tile_bgr.shape)
+        return np.full(tile_bgr.shape[:2], self.fill_value, dtype=np.float32)
+
+
+def test_tiled_inference_preserves_resolution_and_has_no_seams() -> None:
+    # Non-multiple dimensions spanning multiple 512x512 tiles with 64px overlap
+    img = np.full((740, 680, 3), 240, dtype=np.uint8)
+    backend = _RecordingBackend(fill_value=0.72)
+
+    mask = segment_handwriting(img, tile_size=512, overlap=64, backend=backend)
+
+    assert mask.shape == (740, 680)
+    assert mask.dtype == np.uint8
+    assert mask.ndim == 2
+    # Must invoke tiled inference strictly at 512x512 (never downscaled full image)
+    assert len(backend.seen_shapes) >= 4
+    assert all(shape == (512, 512, 3) for shape in backend.seen_shapes)
+    # Hann overlap blending of a uniform field must be completely seam-free
+    expected = int(round(0.72 * 255))
+    assert np.all(np.abs(mask.astype(np.int16) - expected) <= 1)
+
+
+def test_segmentation_detects_handwriting_and_preserves_printed_elements(
+    synthetic_worksheet_bundle: dict[str, object],
+) -> None:
+    shadowed = synthetic_worksheet_bundle["shadowed"]
+    gt_mask = synthetic_worksheet_bundle["gt_mask"]
+    regions = synthetic_worksheet_bundle["regions"]
+    assert isinstance(shadowed, np.ndarray)
+    assert isinstance(gt_mask, np.ndarray)
+    assert isinstance(regions, dict)
+
+    normalized = normalize_illumination(shadowed)
+    prob_mask = segment_handwriting(normalized, tile_size=512, overlap=64, threshold=0.45)
+
+    assert prob_mask.shape == normalized.shape[:2]
+    assert prob_mask.dtype == np.uint8
+    assert prob_mask.ndim == 2
+
+    # Handwritten strokes (blue pen, red teacher marks, graphite pencil) should be strongly detected
+    gt_pixels = prob_mask[gt_mask > 0]
+    assert float((gt_pixels >= 115).mean()) > 0.75
+
+    # Printed black text region (no handwriting) should remain overwhelmingly background (< 3% FP)
+    px1, py1, px2, py2 = regions["printed_text"]
+    printed_crop = prob_mask[py1:py2, px1:px2]
+    assert float((printed_crop >= 115).mean()) < 0.03
+
+    # Solid colored diagram interior must NOT be mistakenly erased as handwriting
+    gx1, gy1, gx2, gy2 = regions["green_block"]
+    diagram_interior = prob_mask[gy1 + 15 : gy2 - 15, gx1 + 15 : gx2 - 15]
+    assert float((diagram_interior >= 115).mean()) < 0.05
+
+
+def test_sensitivity_threshold_controls_binary_mask_aggressiveness(
+    synthetic_worksheet_bundle: dict[str, object],
+) -> None:
+    annotated = synthetic_worksheet_bundle["annotated"]
+    assert isinstance(annotated, np.ndarray)
+
+    aggressive = segment_handwriting(annotated, threshold=0.2, return_binary=True)
+    conservative = segment_handwriting(annotated, threshold=0.8, return_binary=True)
+
+    assert aggressive.dtype == np.uint8 and conservative.dtype == np.uint8
+    assert int(np.count_nonzero(aggressive)) >= int(np.count_nonzero(conservative))
+
+    with pytest.raises(ValueError):
+        segment_handwriting(annotated, threshold=0.95)
+
+
+def test_blending_window_symmetry() -> None:
+    win = create_blending_window(tile_size=512, overlap=64)
+    assert win.shape == (512, 512)
+    assert win.dtype == np.float32
+    assert float(win[256, 256]) == pytest.approx(1.0)
+    assert float(win[0, 0]) > 0.0
+    assert np.allclose(win, win[::-1, :], atol=1e-5)
+    assert np.allclose(win, win[:, ::-1], atol=1e-5)

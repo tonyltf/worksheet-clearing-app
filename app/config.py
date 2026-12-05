@@ -1,0 +1,74 @@
+"""Application configuration loaded from environment variables."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings for API, worker, and CV/ML pipeline."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "AI Worksheet & Homework Clearing Service"
+    api_prefix: str = "/api/v1"
+
+    # Runtime directories
+    models_dir: Path = Field(default=Path("models"))
+    storage_dir: Path = Field(default=Path("storage"))
+
+    # Optional explicit weight overrides
+    segment_model_path: Path | None = None
+    lama_model_path: Path | None = None
+
+    # Inference settings
+    device: Literal["cpu", "cuda"] = "cpu"
+    tile_size: int = Field(default=512, ge=256, le=2048)
+    tile_overlap: int = Field(default=64, ge=16, le=256)
+    default_sensitivity: float = Field(default=0.45, ge=0.1, le=0.9)
+    dilation_iterations: int = Field(default=1, ge=1, le=3)
+    inpaint_backend: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto"
+
+    # Upload & export limits
+    max_upload_bytes: int = 20 * 1024 * 1024  # 20 MB per file
+    default_margin_mm: float = 15.0
+
+    # Queue & state backend
+    redis_url: str = "redis://localhost:6379/0"
+    redis_queue_key: str = "worksheet:jobs:queue"
+    queue_mode: Literal["inline", "redis"] = "inline"
+
+    def resolve_segment_model(self) -> Path | None:
+        """Return explicit or auto-discovered segmentation model weights if present."""
+        if self.segment_model_path and self.segment_model_path.exists():
+            return self.segment_model_path
+        for name in ("segment.onnx", "isnet.onnx", "isnet.pth", "deeplabv3.onnx"):
+            candidate = self.models_dir / name
+            if candidate.exists():
+                return candidate
+        return None
+
+    def resolve_lama_model(self) -> Path | None:
+        """Return explicit or auto-discovered LaMa ONNX weights if present."""
+        if self.lama_model_path and self.lama_model_path.exists():
+            return self.lama_model_path
+        for name in ("lama_fp32.onnx", "lama.onnx"):
+            candidate = self.models_dir / name
+            if candidate.exists():
+                return candidate
+        return None
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached Settings instance."""
+    return Settings()

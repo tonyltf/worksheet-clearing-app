@@ -1,0 +1,2 @@
+# Place pretrained ONNX (.onnx) or PyTorch (.pth) weights here.
+# Run `python scripts/download_models.py` to fetch LaMa ONNX weights.

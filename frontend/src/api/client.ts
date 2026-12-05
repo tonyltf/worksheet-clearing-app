@@ -1,0 +1,105 @@
+export type OutputMode = 'color_clean' | 'bw_print';
+export type OutputFormat = 'png' | 'pdf';
+export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
+
+export interface PageResult {
+  page: number;
+  original_url: string;
+  mask_url: string;
+  cleaned_url: string;
+}
+
+export interface JobCreateResponse {
+  job_id: string;
+  status: JobStatus;
+  page_count: number;
+}
+
+export interface JobStatusResponse {
+  job_id: string;
+  status: JobStatus;
+  progress: number;
+  stage: string;
+  mode: OutputMode;
+  sensitivity: number;
+  auto_dewarp: boolean;
+  output_format: OutputFormat;
+  fit_a4: boolean;
+  page_count: number;
+  results: PageResult[];
+  pdf_url: string | null;
+  error: string | null;
+}
+
+export interface HealthResponse {
+  status: string;
+  device: string;
+  queue_mode: string;
+  lama_model_loaded: boolean;
+  segment_model_loaded: boolean;
+}
+
+export interface CreateJobOptions {
+  files: File[];
+  mode: OutputMode;
+  sensitivity: number;
+  autoDewarp: boolean;
+  outputFormat: OutputFormat;
+}
+
+export async function fetchHealth(): Promise<HealthResponse> {
+  const res = await fetch('/health');
+  if (!res.ok) {
+    throw new Error(`Healthcheck failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function createClearingJob(options: CreateJobOptions): Promise<JobCreateResponse> {
+  const form = new FormData();
+  for (const file of options.files) {
+    form.append('files[]', file, file.name);
+  }
+  form.append('mode', options.mode);
+  form.append('sensitivity', options.sensitivity.toFixed(2));
+  form.append('auto_dewarp', String(options.autoDewarp));
+  form.append('output_format', options.outputFormat);
+
+  const res = await fetch('/api/v1/jobs', {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Upload failed (${res.status}): ${detail}`);
+  }
+  return res.json();
+}
+
+export async function fetchJobStatus(jobId: string): Promise<JobStatusResponse> {
+  const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+  if (!res.ok) {
+    throw new Error(`Status check failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function exportCanvasToA4(
+  canvasBlob: Blob,
+  format: OutputFormat,
+  marginMm = 15,
+): Promise<Blob> {
+  const form = new FormData();
+  form.append('file', canvasBlob, 'touchup.png');
+  form.append('output_format', format);
+  form.append('margin_mm', String(marginMm));
+
+  const res = await fetch('/api/v1/export/a4', {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) {
+    throw new Error(`A4 export failed (${res.status})`);
+  }
+  return res.blob();
+}

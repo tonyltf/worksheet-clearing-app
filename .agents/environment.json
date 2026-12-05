@@ -1,0 +1,13 @@
+{
+  "install": "sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq redis-server libgl1 libglib2.0-0 libheif-dev && uv venv --allow-existing .venv && uv pip install --python .venv/bin/python -e \".[dev]\" && .venv/bin/python scripts/download_models.py && npm --prefix frontend ci --no-audit --no-fund && npm --prefix frontend run build",
+  "terminals": [
+    {
+      "name": "Redis",
+      "command": "redis-server --bind 127.0.0.1 --port 6379 --save \"\" --appendonly no"
+    },
+    {
+      "name": "API & Studio",
+      "command": ".venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000"
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+"""API integration tests for 2-page batch processing and artifact serving."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
+from app.pipeline.s5_postprocess import export_png_bytes
+
+
+def _wait_for_completion(client: TestClient, job_id: str, timeout_s: float = 30.0) -> dict:
+    deadline = time.monotonic() + timeout_s
+    seen_statuses: list[str] = []
+    last_payload: dict = {}
+
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/v1/jobs/{job_id}")
+        assert resp.status_code == 200
+        payload = resp.json()
+        last_payload = payload
+        if not seen_statuses or seen_statuses[-1] != payload["status"]:
+            seen_statuses.append(payload["status"])
+        if payload["status"] in ("completed", "failed"):
+            return payload
+        time.sleep(0.1)
+
+    raise TimeoutError(f"Job {job_id} did not finish within {timeout_s}s; last={last_payload}")
+
+
+def test_two_page_batch_upload_and_pdf_png_artifacts(
+    tmp_path: Path,
+    synthetic_worksheet_bundle: dict[str, object],
+) -> None:
+    shadowed = synthetic_worksheet_bundle["shadowed"]
+    angled = synthetic_worksheet_bundle["angled"]
+    assert isinstance(shadowed, np.ndarray)
+    assert isinstance(angled, np.ndarray)
+
+    settings = Settings(
+        storage_dir=tmp_path / "storage",
+        models_dir=tmp_path / "models",
+        queue_mode="inline",
+        inpaint_backend="opencv",
+    )
+    app = create_app(settings=settings)
+
+    page1_bytes = export_png_bytes(shadowed)
+    page2_bytes = export_png_bytes(angled)
+
+    with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+
+        # Upload 2-page batch using SPEC.md `files[]` field and output_format=pdf
+        create_resp = client.post(
+            "/api/v1/jobs",
+            files=[
+                ("files[]", ("page1.png", page1_bytes, "image/png")),
+                ("files[]", ("page2.png", page2_bytes, "image/png")),
+            ],
+            data={
+                "mode": "color_clean",
+                "sensitivity": "0.45",
+                "auto_dewarp": "true",
+                "output_format": "pdf",
+            },
+        )
+        assert create_resp.status_code == 202
+        created = create_resp.json()
+        assert created["status"] == "queued"
+        assert created["page_count"] == 2
+        job_id = created["job_id"]
+
+        done = _wait_for_completion(client, job_id)
+        assert done["status"] == "completed", f"Job failed: {done}"
+        assert done["progress"] == 100
+        assert len(done["results"]) == 2
+        assert done["pdf_url"] is not None
+
+        # Verify every page artifact (original, mask, cleaned) is a valid PNG
+        for idx, page_res in enumerate(done["results"], start=1):
+            assert page_res["page"] == idx
+            for key in ("original_url", "mask_url", "cleaned_url"):
+                file_resp = client.get(page_res[key])
+                assert file_resp.status_code == 200
+                assert file_resp.headers["content-type"] == "image/png"
+                assert file_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Verify multi-page PDF download via both pdf_url and /result
+        pdf_resp = client.get(done["pdf_url"])
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.headers["content-type"] == "application/pdf"
+        assert pdf_resp.content[:5] == b"%PDF-"
+
+        result_pdf = client.get(f"/api/v1/jobs/{job_id}/result")
+        assert result_pdf.status_code == 200
+        assert result_pdf.headers["content-type"] == "application/pdf"
+        assert result_pdf.content[:5] == b"%PDF-"
+
+        # Verify A4 PNG download via /result?format=png&fit_a4=true
+        a4_png = client.get(f"/api/v1/jobs/{job_id}/result?format=png&page=1&fit_a4=true")
+        assert a4_png.status_code == 200
+        assert a4_png.headers["content-type"] == "image/png"
+        assert a4_png.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Verify manual touch-up A4 export endpoint
+        export_resp = client.post(
+            "/api/v1/export/a4",
+            files={"file": ("touchup.png", page1_bytes, "image/png")},
+            data={"output_format": "png", "margin_mm": "15"},
+        )
+        assert export_resp.status_code == 200
+        assert export_resp.headers["content-type"] == "image/png"
+        assert export_resp.content[:8] == b"\x89PNG\r\n\x1a\n"

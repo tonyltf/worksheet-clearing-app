@@ -1,0 +1,284 @@
+"""REST API routes implementing the SPEC.md contract (/jobs, /jobs/{id}, /jobs/{id}/result)."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Literal
+
+import cv2
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import FileResponse, Response
+from starlette.datastructures import UploadFile as StarletteUploadFile
+
+from app.config import Settings, get_settings
+from app.pipeline.s1_dewarp import load_image_with_exif
+from app.pipeline.s5_postprocess import export_pdf_bytes, export_png_bytes, fit_to_a4_canvas
+from app.schemas import JobCreateResponse, JobRecord, JobStatusResponse, OutputFormat, OutputMode
+from app.storage import JobStorage
+from app.worker.tasks import enqueue_job
+
+router = APIRouter(tags=["jobs"])
+
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+
+
+def _parse_bool(raw: object, default: bool) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+@router.post(
+    "/jobs",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=JobCreateResponse,
+)
+async def create_job(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> JobCreateResponse:
+    """Accept one or more worksheet images (multipart/form-data) and queue clearing job.
+
+    Supports both ``files[]`` (per SPEC.md) and ``files`` multipart field names.
+    """
+    form = await request.form()
+
+    uploads: list[StarletteUploadFile] = []
+    for key in ("files[]", "files", "file"):
+        for item in form.getlist(key):
+            if isinstance(item, StarletteUploadFile):
+                uploads.append(item)
+
+    if not uploads:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="At least one image file must be provided in 'files[]' or 'files'.",
+        )
+
+    mode_raw = str(form.get("mode", "color_clean"))
+    if mode_raw not in ("color_clean", "bw_print"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="mode must be 'color_clean' or 'bw_print'.",
+        )
+    mode: OutputMode = mode_raw  # type: ignore[assignment]
+
+    output_format_raw = str(form.get("output_format", "png"))
+    if output_format_raw not in ("png", "pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="output_format must be 'png' or 'pdf'.",
+        )
+    output_format: OutputFormat = output_format_raw  # type: ignore[assignment]
+
+    try:
+        sensitivity = float(form.get("sensitivity", settings.default_sensitivity))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="sensitivity must be a float between 0.1 and 0.9.",
+        ) from exc
+
+    if not (0.1 <= sensitivity <= 0.9):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="sensitivity must be between 0.1 and 0.9.",
+        )
+
+    auto_dewarp = _parse_bool(form.get("auto_dewarp"), default=True)
+    fit_a4 = _parse_bool(form.get("fit_a4"), default=False)
+    try:
+        margin_mm = float(form.get("margin_mm", settings.default_margin_mm))
+    except (TypeError, ValueError):
+        margin_mm = settings.default_margin_mm
+
+    job_id = str(uuid.uuid4())
+    storage = JobStorage(settings)
+    saved_inputs: list[str] = []
+
+    for idx, upload in enumerate(uploads, start=1):
+        filename = upload.filename or f"page_{idx}.png"
+        ext = Path(filename).suffix.lower()
+        if ext and ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported file format '{ext}'. Supported: jpg, png, webp, heic.",
+            )
+
+        data = await upload.read()
+        if not data:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Uploaded file '{filename}' is empty.",
+            )
+        if len(data) > settings.max_upload_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File '{filename}' exceeds the 20 MB upload limit.",
+            )
+
+        saved_name = storage.save_input_file(job_id, idx, filename, data)
+        saved_inputs.append(saved_name)
+
+    record = JobRecord(
+        job_id=job_id,
+        status="queued",
+        progress=0,
+        stage="queued",
+        mode=mode,
+        sensitivity=sensitivity,
+        auto_dewarp=auto_dewarp,
+        output_format=output_format,
+        fit_a4=fit_a4,
+        margin_mm=margin_mm,
+        input_files=saved_inputs,
+    )
+    storage.save_job(record)
+    enqueue_job(job_id, settings=settings)
+
+    return JobCreateResponse(
+        job_id=job_id,
+        status="queued",
+        page_count=len(saved_inputs),
+    )
+
+
+@router.get("/jobs/{job_id}", response_model=JobStatusResponse)
+def get_job_status(
+    job_id: str,
+    settings: Settings = Depends(get_settings),
+) -> JobStatusResponse:
+    """Return current processing status, progress percentage, stage, and artifact URLs."""
+    storage = JobStorage(settings)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    return record.to_status_response(api_prefix=settings.api_prefix)
+
+
+@router.get("/jobs/{job_id}/files/{filename}")
+def get_job_artifact_file(
+    job_id: str,
+    filename: str,
+    settings: Settings = Depends(get_settings),
+) -> FileResponse:
+    """Serve an individual generated PNG or PDF artifact for a job."""
+    storage = JobStorage(settings)
+    artifact_path = storage.resolve_output_file(job_id, filename)
+    if artifact_path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+
+    media_type = "application/pdf" if artifact_path.suffix.lower() == ".pdf" else "image/png"
+    return FileResponse(path=artifact_path, media_type=media_type, filename=artifact_path.name)
+
+
+@router.get("/jobs/{job_id}/result")
+def download_job_result(
+    job_id: str,
+    format: Literal["png", "pdf"] | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    fit_a4: bool = Query(default=False),
+    margin_mm: float = Query(default=15.0, ge=0.0, le=50.0),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """Download the final processed result (PNG page or multi-page A4 PDF)."""
+    storage = JobStorage(settings)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if record.status != "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Job is not completed yet (status={record.status}).",
+        )
+
+    target_format = format or record.output_format
+
+    if target_format == "pdf":
+        if record.pdf_filename and not fit_a4:
+            pdf_path = storage.resolve_output_file(job_id, record.pdf_filename)
+            if pdf_path is not None:
+                return FileResponse(
+                    path=pdf_path,
+                    media_type="application/pdf",
+                    filename=f"worksheet_{job_id[:8]}.pdf",
+                )
+
+        pages_bgr = []
+        for idx in range(1, len(record.results) + 1):
+            clean_path = storage.resolve_output_file(job_id, f"page_{idx}_clean.png")
+            if clean_path is None:
+                continue
+            img = cv2.imread(str(clean_path), cv2.IMREAD_COLOR)
+            if img is None:
+                continue
+            if fit_a4:
+                img = fit_to_a4_canvas(img, margin_mm=margin_mm)
+            pages_bgr.append(img)
+
+        if not pages_bgr:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No cleaned pages found")
+
+        pdf_bytes = export_pdf_bytes(pages_bgr)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="worksheet_{job_id[:8]}.pdf"'},
+        )
+
+    clean_path = storage.resolve_output_file(job_id, f"page_{page}_clean.png")
+    if clean_path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Page {page} not found")
+
+    if fit_a4:
+        img = cv2.imread(str(clean_path), cv2.IMREAD_COLOR)
+        if img is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed reading page"
+            )
+        a4_img = fit_to_a4_canvas(img, margin_mm=margin_mm)
+        return Response(
+            content=export_png_bytes(a4_img),
+            media_type="image/png",
+            headers={
+                "Content-Disposition": f'attachment; filename="worksheet_{job_id[:8]}_p{page}_a4.png"'
+            },
+        )
+
+    return FileResponse(
+        path=clean_path,
+        media_type="image/png",
+        filename=f"worksheet_{job_id[:8]}_p{page}.png",
+    )
+
+
+@router.post("/export/a4")
+async def export_touchup_a4(
+    file: UploadFile = File(...),
+    output_format: Literal["png", "pdf"] = Form(default="png"),
+    margin_mm: float = Form(default=15.0),
+) -> Response:
+    """Pack a manually touched-up canvas image onto a 300 DPI A4 PNG (2480x3508) or PDF."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty image upload")
+
+    img_bgr = load_image_with_exif(data)
+    a4_img = fit_to_a4_canvas(img_bgr, margin_mm=margin_mm)
+
+    if output_format == "pdf":
+        pdf_bytes = export_pdf_bytes([a4_img])
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="worksheet_a4.pdf"'},
+        )
+
+    return Response(
+        content=export_png_bytes(a4_img),
+        media_type="image/png",
+        headers={"Content-Disposition": 'attachment; filename="worksheet_a4.png"'},
+    )
