@@ -1,32 +1,25 @@
-# React + TypeScript + Vite
+# ClearSheet Web Studio (`frontend/`)
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+TypeScript + React (Vite) web interface for the AI Worksheet & Homework Clearing Service.
 
-Currently, two official plugins are available:
+## Features
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **Multi-Format Upload (`src/components/UploadDropzone.tsx`):** Drag-and-drop or browse multiple images (`JPG`, `PNG`, `WebP`, `HEIC`) and multi-page `.pdf` files with thumbnails / PDF badges.
+- **Deterministic Pipeline Tracker (`src/components/PipelineProgress.tsx`):** Live polling of all 5 backend stages (`Dewarp → Shadow Norm → Tile Segment → LaMa Inpaint → Post-Process`).
+- **Compare Slider (`src/components/CompareSlider.tsx`):** Interactive split-screen Before/After comparison slider with optional detected handwriting mask overlay.
+- **Post-Upload Re-tuning (`src/App.tsx`):** Adjust **Sensitivity** (`0.10–0.90`) or toggle **Color Clean / B&W Print** after processing via `POST /api/v1/jobs/{id}/reprocess` (reuses cached Stage 2 & 3 outputs).
+- **Per-Section Region Selector (`src/components/RegionSelector.tsx`):** Click highlighted sections on the worksheet to toggle each detected region between **ERASE** and **KEEP**, with `Erase All`, `Keep All`, and `Apply Selection`.
+- **Manual Touch-Up & Draw Studio (`src/components/TouchupCanvas.tsx`):** Full-resolution HTML5 Canvas with 4 tools (`White Eraser`, `Restore Original`, `Draw Pen` with ink colors, and `Add Text`) plus Undo/Redo/Reset. Edits auto-save when switching pages (`P1`, `P2`, …) or exporting a multi-page A4 PDF.
 
-## React Compiler
+## Commands
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+```bash
+# Install dependencies
+npm ci
 
-## Expanding the Oxlint configuration
+# Run Vite dev server (proxies /api and /health to http://127.0.0.1:8000)
+npm run dev
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+# Type-check and build production bundle into frontend/dist/ (served automatically by FastAPI)
+npm run build
 ```
-
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.

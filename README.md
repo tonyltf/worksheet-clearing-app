@@ -1,23 +1,109 @@
-# AI Worksheet & Homework Clearing Service
+# ClearSheet — AI Worksheet & Homework Clearing Service
 
-Self-hosted web service and REST API for cleaning photographed or scanned worksheets by automatically flattening perspective, removing uneven shadows, segmenting handwritten notes/grading marks, reconstructing broken underlines/grid lines via LaMa inpainting, and exporting print-ready A4 PNGs or multi-page PDFs.
+Self-hosted web service and REST API for restoring photographed or scanned school worksheets to print-ready 300 DPI A4 pages. Upload single/multiple images (`JPG`, `PNG`, `WebP`, `HEIC`) or **multi-page PDFs**, and ClearSheet automatically flattens perspective, removes uneven shadows, segments handwriting & red grading marks via tiled **4-class IS-Net ONNX**, protects printed underlines/boxes, reconstructs crossings via **LaMa ONNX inpainting**, and exports lossless PNGs or multi-page A4 PDFs.
 
-## Quick Start
+## Key Features
+
+- **Deterministic 5-Stage CV/ML Pipeline (`app/pipeline/`):**
+  1. **Dewarp (`s1_dewarp.py`):** EXIF auto-orientation, multi-page PDF rasterization at full **300 DPI** (`pypdfium2`), Canny + 4-point contour detection, native-resolution perspective rectification.
+  2. **Illumination Normalization (`s2_illumination.py`):** Per-channel `7×7` dilation + large-kernel median illumination removal while protecting solid colored diagrams/illustrations (no pre-segmentation binary thresholding).
+  3. **Tiled Semantic Handwriting Segmentation (`s3_segment.py`):** Native-resolution overlapping tiled inference (`512×512` or `1024×1024`, `64 px` Hann-blended overlap) using 4-class **IS-Net ONNX** (`guoguo27/handwriting-segmenter`, Apache-2.0) fused with thin chromatic pen detection.
+  4. **Rule-Protected Mask Refinement & Hybrid LaMa Inpainting (`s4_inpaint.py`):** Morphological printed-rule guard (protects horizontal underlines, box edges, and table dividers), dual-threshold hysteresis + ink-aware halo completion, clickable section extraction, local paper fill for isolated blank-paper strokes, and native-resolution **LaMa ONNX** (`Carve/LaMa-ONNX`) reconstruction for strokes crossing printed lines/text.
+  5. **Print Post-Processing & A4 Export (`s5_postprocess.py`):** `color_clean` (snaps `L > 240` paper to `#FFFFFF` while preserving colors), `bw_print`, 300 DPI A4 canvas packing (`2480×3508` px with 15 mm margins), lossless PNG, and multi-page A4 PDF (`img2pdf`).
+- **Post-Upload Fine-Tuning (No Re-upload Needed):** Caches Stage 2 & 3 intermediates so adjusting **Sensitivity** (`0.10–0.90`), switching **Color Clean / B&W Print**, or toggling detected regions only re-runs Stages 4 & 5.
+- **Interactive Per-Section Erase / Keep Selector:** Click any detected handwriting region on the page to toggle between **ERASE** (dashed red) and **KEEP** (solid green) — ideal for preserving printed illustrations or diagrams.
+- **4-Tool Manual Touch-Up & Draw Studio:** HTML5 Canvas tools (`White Eraser`, `Restore Original`, `Draw Pen` with ink colors, and `Add Text`) with Undo/Redo/Reset; edits persist across page switches and are included in multi-page A4 PDF exports.
+
+---
+
+## Quick Start (Local Development)
+
+### Prerequisites
+- Python 3.11+ (`uv` recommended)
+- Node.js 22+
+- System libraries (Linux/Ubuntu): `libgl1`, `libglib2.0-0`, `libheif-dev`, and optionally `redis-server`
+
+### Setup & Run
 
 ```bash
-# 1. Create virtualenv & install dependencies
-uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
+# 1. Create virtualenv and install Python dependencies
+uv venv .venv
+uv pip install --python .venv/bin/python -e ".[dev]"
 
-# 2. (Optional) Download pretrained ONNX weights (LaMa inpainting)
+# 2. Download pretrained ONNX weights (IS-Net segmentation + LaMa inpainting, ~366 MB total)
 .venv/bin/python scripts/download_models.py
 
-# 3. Run unit & integration tests
-.venv/bin/pytest
+# 3. Build the React + TypeScript Web UI
+npm --prefix frontend ci
+npm --prefix frontend run build
 
-# 4. Run API server (uses inline background worker by default, or Redis when QUEUE_MODE=redis)
+# 4. Start the API + Web UI server
 .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-## Architecture
+Open the Web UI at `http://localhost:8000` (API docs at `http://localhost:8000/docs`).
 
-See [SPEC.md](./SPEC.md) and [AGENTS.md](./AGENTS.md) for full architecture, pipeline stage specifications, and invariants.
+### Containerized Deployment (Docker / Rootless Podman)
+
+```bash
+# Download weights into ./models/ first (mounted read-only into containers)
+.venv/bin/python scripts/download_models.py
+
+# Launch Redis + API + background Worker
+docker compose up --build
+```
+
+---
+
+## Configuration & Performance Options
+
+Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DEVICE` | `cpu` | Inference device: `cpu` or `cuda` (install `onnxruntime-gpu` for NVIDIA CUDA acceleration) |
+| `INPAINT_BACKEND` | `auto` | `auto` (uses LaMa ONNX if present), `onnx`, `simple_lama`, or `opencv` (fast ~1–2 s CPU fallback with line bridging) |
+| `QUEUE_MODE` | `inline` | `inline` (single-process background executor) or `redis` (decoupled Redis queue + `python -m app.worker.tasks`) |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URI when `QUEUE_MODE=redis` |
+| `TILE_SIZE` | `512` | Base tile size (`512` or `1024`; dynamic IS-Net auto-uses `1024` on pages `>= 1024 px`) |
+| `TILE_OVERLAP` | `64` | Overlap in pixels between adjacent tiles |
+| `PDF_RENDER_DPI` | `300.0` | Rasterization DPI for uploaded multi-page PDFs |
+| `MAX_PDF_PAGES` | `30` | Maximum pages expanded per upload batch |
+| `MAX_PDF_UPLOAD_BYTES` | `52428800` | Max PDF upload size (50 MB; images are capped at 20 MB each) |
+
+**Fast CPU-only mode** (keeps full IS-Net ONNX segmentation, runs ~50× faster Stage 4 on CPU):
+```bash
+INPAINT_BACKEND=opencv .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+---
+
+## REST API Summary
+
+| Method & Endpoint | Description |
+| --- | --- |
+| `GET /health` | Service status, active device, and loaded ONNX model flags (`segment_model_loaded`, `lama_model_loaded`) |
+| `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`). Returns `202 Accepted` |
+| `GET /api/v1/jobs/{job_id}` | Poll status, progress (`0–100`), active stage, `revision`, artifact URLs, and per-page detected `regions` |
+| `POST /api/v1/jobs/{job_id}/reprocess` | Re-apply `sensitivity`, `mode`, and/or `keep_regions` using cached Stage 2 & 3 intermediates (skips Stages 1–3) |
+| `POST /api/v1/jobs/{job_id}/pages/{page}/touchup` | Save manual HTML5 Canvas edits for a page so multi-page PDF exports include them |
+| `GET /api/v1/jobs/{job_id}/files/{filename}` | Download an individual PNG or PDF artifact |
+| `GET /api/v1/jobs/{job_id}/result` | Download final cleaned page PNG (`?format=png&page=1&fit_a4=true`) or full multi-page A4 PDF (`?format=pdf&fit_a4=true`) |
+| `POST /api/v1/export/a4` | Pack any uploaded PNG canvas onto a 300 DPI A4 (`2480×3508` px) PNG or PDF with configurable `margin_mm` |
+
+---
+
+## Testing & Linting
+
+```bash
+# Run all 26 unit & integration tests (Stages 1–5, IS-Net ONNX, LaMa ONNX line continuity, API, PDF, Redis worker)
+.venv/bin/pytest -v
+
+# Lint Python code
+.venv/bin/ruff check app tests scripts
+
+# Type-check and build frontend
+npm --prefix frontend run build
+```
+
+See [SPEC.md](./SPEC.md), [AGENTS.md](./AGENTS.md), and [frontend/README.md](./frontend/README.md) for detailed architecture and engineering invariants.
