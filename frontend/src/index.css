@@ -864,6 +864,153 @@ body {
   color: var(--ink-secondary);
 }
 
+/* Interactive Region Selector */
+.region-selector-shell {
+  width: 100%;
+  max-width: 820px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.region-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  padding: 0.65rem 1rem;
+}
+
+.region-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.22rem 0.55rem;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.legend-chip.erase {
+  background: var(--accent-vermilion-soft);
+  color: var(--accent-vermilion-hover);
+}
+
+.legend-chip.keep {
+  background: var(--accent-forest-soft);
+  color: var(--accent-forest);
+}
+
+.legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.legend-dot.erase {
+  background: var(--accent-vermilion);
+}
+
+.legend-dot.keep {
+  background: var(--accent-forest);
+}
+
+.region-stage-frame {
+  position: relative;
+  width: 100%;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-floating);
+  overflow: hidden;
+  line-height: 0;
+  user-select: none;
+}
+
+.region-overlay-layer {
+  position: absolute;
+  inset: 0;
+}
+
+.region-box {
+  position: absolute;
+  padding: 0;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.region-box.erase {
+  background: rgba(198, 72, 47, 0.2);
+  border: 2px dashed rgba(198, 72, 47, 0.9);
+}
+
+.region-box.erase:hover {
+  background: rgba(198, 72, 47, 0.34);
+  z-index: 10;
+}
+
+.region-box.keep {
+  background: rgba(36, 102, 82, 0.18);
+  border: 2px solid rgba(36, 102, 82, 0.95);
+}
+
+.region-box.keep:hover {
+  background: rgba(36, 102, 82, 0.3);
+  z-index: 10;
+}
+
+.region-badge {
+  position: absolute;
+  top: -1px;
+  left: -1px;
+  transform: translateY(-100%);
+  padding: 2px 5px;
+  border-radius: 3px 3px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: #ffffff;
+  pointer-events: none;
+  opacity: 0.88;
+}
+
+.region-box.erase .region-badge {
+  background: var(--accent-vermilion);
+}
+
+.region-box.keep .region-badge {
+  background: var(--accent-forest);
+}
+
+.region-box:hover .region-badge {
+  opacity: 1;
+}
+
+.region-empty-state {
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  padding: 2rem;
+  text-align: center;
+  color: var(--ink-secondary);
+  font-size: 0.9rem;
+}
+
 /* Export Footer Bar */
 .export-bar {
   padding: 1.05rem 1.4rem;

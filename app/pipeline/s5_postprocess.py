@@ -48,10 +48,10 @@ def _convert_bw_print(image_bgr: np.ndarray) -> np.ndarray:
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY,
         block_size,
-        12,
+        22,
     )
-    # Snap clearly bright paper pixels to white to avoid background speckling
-    bw = np.where(gray > 230, 255, adaptive).astype(np.uint8)
+    # Snap clearly bright paper & faint light-gray residuals to white to avoid ghosting
+    bw = np.where(gray > 205, 255, adaptive).astype(np.uint8)
     # Preserve definitely dark ink cores even inside thick printed shapes
     bw = np.where(gray < 95, 0, bw).astype(np.uint8)
     return np.ascontiguousarray(cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR), dtype=np.uint8)

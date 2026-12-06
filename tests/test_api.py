@@ -135,3 +135,19 @@ def test_two_page_batch_upload_and_pdf_png_artifacts(
         clean_v2 = client.get(reproc_done["results"][0]["cleaned_url"])
         assert clean_v2.status_code == 200
         assert clean_v2.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Verify detected regions are exposed and can be selectively toggled to KEEP
+        p1_regions = reproc_done["results"][0]["regions"]
+        assert len(p1_regions) >= 1
+        first_region_id = p1_regions[0]["id"]
+
+        keep_resp = client.post(
+            f"/api/v1/jobs/{job_id}/reprocess",
+            json={"keep_regions": {1: [first_region_id]}},
+        )
+        assert keep_resp.status_code == 202
+        keep_done = _wait_for_completion(client, job_id)
+        assert keep_done["status"] == "completed"
+        assert keep_done["revision"] == 3
+        updated_first = next(r for r in keep_done["results"][0]["regions"] if r["id"] == first_region_id)
+        assert updated_first["action"] == "keep"

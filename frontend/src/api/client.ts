@@ -1,12 +1,26 @@
 export type OutputMode = 'color_clean' | 'bw_print';
 export type OutputFormat = 'png' | 'pdf';
 export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
+export type RegionAction = 'erase' | 'keep';
+
+export interface DetectedRegion {
+  id: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  area: number;
+  action: RegionAction;
+}
 
 export interface PageResult {
   page: number;
   original_url: string;
   mask_url: string;
   cleaned_url: string;
+  image_width: number;
+  image_height: number;
+  regions: DetectedRegion[];
 }
 
 export interface JobCreateResponse {
@@ -33,9 +47,10 @@ export interface JobStatusResponse {
 }
 
 export interface ReprocessJobOptions {
-  sensitivity: number;
+  sensitivity?: number;
   mode?: OutputMode;
   outputFormat?: OutputFormat;
+  keepRegions?: Record<number, number[]>;
 }
 
 export interface HealthResponse {
@@ -87,14 +102,16 @@ export async function reprocessClearingJob(
   jobId: string,
   options: ReprocessJobOptions,
 ): Promise<JobStatusResponse> {
+  const body: Record<string, unknown> = {};
+  if (options.sensitivity !== undefined) body.sensitivity = options.sensitivity;
+  if (options.mode !== undefined) body.mode = options.mode;
+  if (options.outputFormat !== undefined) body.output_format = options.outputFormat;
+  if (options.keepRegions !== undefined) body.keep_regions = options.keepRegions;
+
   const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/reprocess`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      sensitivity: options.sensitivity,
-      mode: options.mode,
-      output_format: options.outputFormat,
-    }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     const detail = await res.text();

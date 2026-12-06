@@ -9,15 +9,31 @@ from pydantic import BaseModel, Field
 OutputMode = Literal["color_clean", "bw_print"]
 OutputFormat = Literal["png", "pdf"]
 JobStatus = Literal["queued", "processing", "completed", "failed"]
+RegionAction = Literal["erase", "keep"]
+
+
+class DetectedRegion(BaseModel):
+    """A grouped handwriting/marking section detected on a worksheet page."""
+
+    id: int = Field(..., ge=1)
+    x: int = Field(..., ge=0)
+    y: int = Field(..., ge=0)
+    width: int = Field(..., ge=1)
+    height: int = Field(..., ge=1)
+    area: int = Field(..., ge=1)
+    action: RegionAction = "erase"
 
 
 class PageResult(BaseModel):
-    """Artifacts generated for a single processed worksheet page."""
+    """Artifacts and detected interactive regions for a single processed worksheet page."""
 
     page: int = Field(..., ge=1)
     original_url: str
     mask_url: str
     cleaned_url: str
+    image_width: int = Field(default=0, ge=0)
+    image_height: int = Field(default=0, ge=0)
+    regions: list[DetectedRegion] = Field(default_factory=list)
 
 
 class JobCreateResponse(BaseModel):
@@ -29,11 +45,12 @@ class JobCreateResponse(BaseModel):
 
 
 class JobReprocessRequest(BaseModel):
-    """Request body for re-tuning sensitivity or output mode on an already-processed job."""
+    """Request body for re-tuning sensitivity, mode, or per-region keep/erase selections."""
 
-    sensitivity: float = Field(..., ge=0.1, le=0.9)
+    sensitivity: float | None = Field(default=None, ge=0.1, le=0.9)
     mode: OutputMode | None = None
     output_format: OutputFormat | None = None
+    keep_regions: dict[int, list[int]] | None = None
 
 
 class JobStatusResponse(BaseModel):
@@ -69,6 +86,7 @@ class JobRecord(BaseModel):
     fit_a4: bool = False
     margin_mm: float = 15.0
     revision: int = 1
+    keep_regions: dict[int, list[int]] = Field(default_factory=dict)
     input_files: list[str] = Field(default_factory=list)
     results: list[PageResult] = Field(default_factory=list)
     pdf_filename: str | None = None
@@ -82,6 +100,9 @@ class JobRecord(BaseModel):
                 original_url=f"{res.original_url.split('?')[0]}{suffix}",
                 mask_url=f"{res.mask_url.split('?')[0]}{suffix}",
                 cleaned_url=f"{res.cleaned_url.split('?')[0]}{suffix}",
+                image_width=res.image_width,
+                image_height=res.image_height,
+                regions=res.regions,
             )
             for res in self.results
         ]

@@ -64,6 +64,40 @@ def test_refine_mask_hysteresis_connects_weak_stroke_without_isolated_fp() -> No
     assert refined[47, 48] == 0
 
 
+def test_printed_rule_protection_preserves_horizontal_underline() -> None:
+    from app.pipeline.s4_inpaint import detect_printed_rules
+
+    img = np.full((200, 400, 3), 250, dtype=np.uint8)
+    # 2px black printed horizontal answer underline
+    cv2.line(img, (40, 120), (360, 120), (15, 15, 15), 2)
+    rules = detect_printed_rules(img)
+    assert rules[120, 200] == 255
+
+    # Even if a noisy probability map accidentally flags the underline at 0.60,
+    # refine_mask with image_bgr must keep the uncrossed underline protected!
+    noisy_prob = np.zeros((200, 400), dtype=np.uint8)
+    noisy_prob[119:122, 40:360] = 160
+    refined = refine_mask(noisy_prob, threshold=0.45, dilation_iterations=1, image_bgr=img)
+    assert refined[120, 200] == 0
+
+
+def test_extract_and_apply_keep_regions() -> None:
+    from app.pipeline.s4_inpaint import apply_keep_regions, extract_mask_regions
+
+    mask = np.zeros((300, 300), dtype=np.uint8)
+    mask[30:60, 30:80] = 255  # Region 1 (top-left)
+    mask[180:220, 180:240] = 255  # Region 2 (bottom-right)
+
+    regions, label_map = extract_mask_regions(mask)
+    assert len(regions) == 2
+    assert regions[0]["id"] == 1 and regions[0]["action"] == "erase"
+    assert regions[1]["id"] == 2 and regions[1]["action"] == "erase"
+
+    filtered = apply_keep_regions(mask, label_map, keep_ids={1})
+    assert np.count_nonzero(filtered[30:60, 30:80]) == 0
+    assert np.count_nonzero(filtered[180:220, 180:240]) > 0
+
+
 def test_line_continuity_opencv_fallback_meets_psnr_and_ssim() -> None:
     clean, annotated, (x1, y1, x2, y2) = _make_underline_crossing_fixture()
     prob_mask = segment_handwriting(annotated, tile_size=512, overlap=64, threshold=0.45)

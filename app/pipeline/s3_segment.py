@@ -119,7 +119,8 @@ class OnnxSegmentationBackend(SegmentationBackend):
         self.fixed_h = shape[2] if len(shape) == 4 and isinstance(shape[2], int) else None
         self.fixed_w = shape[3] if len(shape) == 4 and isinstance(shape[3], int) else None
 
-    def predict_tile(self, tile_bgr: np.ndarray) -> np.ndarray:
+    def predict_tile_with_printed(self, tile_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        """Predict both handwriting probability [0, 1] and optional printed-text probability [0, 1]."""
         orig_h, orig_w = tile_bgr.shape[:2]
         rgb = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2RGB)
 
@@ -140,6 +141,8 @@ class OnnxSegmentationBackend(SegmentationBackend):
         raw_out = self.session.run([self.output_name], {self.input_name: tensor})[0]
 
         prob = np.asarray(raw_out, dtype=np.float32)
+        printed_prob: np.ndarray | None = None
+
         if prob.ndim == 4:
             num_classes = prob.shape[1]
             if num_classes == 4:
@@ -148,6 +151,7 @@ class OnnxSegmentationBackend(SegmentationBackend):
                 logits = logits - np.max(logits, axis=0, keepdims=True)
                 exp_l = np.exp(logits)
                 softmax = exp_l / np.maximum(np.sum(exp_l, axis=0, keepdims=True), 1e-6)
+                printed_prob = np.clip(softmax[1], 0.0, 1.0)
                 prob = softmax[2] + softmax[3]
             elif num_classes == 1:
                 prob = prob[0, 0]
@@ -166,12 +170,21 @@ class OnnxSegmentationBackend(SegmentationBackend):
         prob = np.clip(prob, 0.0, 1.0)
         if prob.shape != (orig_h, orig_w):
             prob = cv2.resize(prob, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+        if printed_prob is not None and printed_prob.shape != (orig_h, orig_w):
+            printed_prob = cv2.resize(printed_prob, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
 
         if self.fuse_chromatic_pen:
             color_prob = _detect_chromatic_pen_strokes(tile_bgr)
             prob = np.maximum(prob, color_prob)
 
-        return np.clip(prob, 0.0, 1.0).astype(np.float32)
+        return (
+            np.clip(prob, 0.0, 1.0).astype(np.float32),
+            printed_prob.astype(np.float32) if printed_prob is not None else None,
+        )
+
+    def predict_tile(self, tile_bgr: np.ndarray) -> np.ndarray:
+        prob, _ = self.predict_tile_with_printed(tile_bgr)
+        return prob
 
 
 class TorchSegmentationBackend(SegmentationBackend):
@@ -356,6 +369,77 @@ def load_segmentation_backend(
     return HeuristicHandwritingBackend()
 
 
+def segment_handwriting_detailed(
+    image: np.ndarray,
+    tile_size: int = 512,
+    overlap: int = 64,
+    threshold: float = 0.45,
+    backend: SegmentationBackend | None = None,
+    model_path: str | Path | None = None,
+    device: Literal["cpu", "cuda"] = "cpu",
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Run tiled segmentation and return ``(handwriting_prob_u8, printed_prob_u8 | None)``."""
+    if image.dtype != np.uint8:
+        raise ValueError(f"Expected uint8 image, got {image.dtype}")
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError(f"Expected 3-channel BGR image, got shape {image.shape}")
+    if not (0.1 <= threshold <= 0.9):
+        raise ValueError(f"threshold must be within [0.1, 0.9], got {threshold}")
+
+    active_backend = backend or load_segmentation_backend(model_path=model_path, device=device)
+
+    effective_tile = tile_size
+    if (
+        isinstance(active_backend, OnnxSegmentationBackend)
+        and active_backend.fixed_h is None
+        and tile_size == 512
+        and min(image.shape[:2]) >= 1024
+    ):
+        effective_tile = 1024
+
+    padded, (orig_h, orig_w) = pad_to_min_tile_size(image, tile_size=effective_tile)
+    pad_h, pad_w = padded.shape[:2]
+
+    window = create_blending_window(tile_size=effective_tile, overlap=overlap)
+    prob_accum = np.zeros((pad_h, pad_w), dtype=np.float32)
+    printed_accum: np.ndarray | None = None
+    weight_accum = np.zeros((pad_h, pad_w), dtype=np.float32)
+
+    y_starts = compute_tile_starts(pad_h, effective_tile, overlap)
+    x_starts = compute_tile_starts(pad_w, effective_tile, overlap)
+
+    for y in y_starts:
+        for x in x_starts:
+            tile = padded[y : y + effective_tile, x : x + effective_tile]
+            if isinstance(active_backend, OnnxSegmentationBackend):
+                tile_prob, tile_printed = active_backend.predict_tile_with_printed(tile)
+            else:
+                tile_prob, tile_printed = active_backend.predict_tile(tile), None
+
+            if tile_prob.shape != (effective_tile, effective_tile):
+                raise RuntimeError(
+                    f"Segmentation backend returned shape {tile_prob.shape}, "
+                    f"expected {(effective_tile, effective_tile)}"
+                )
+            prob_accum[y : y + effective_tile, x : x + effective_tile] += tile_prob * window
+            if tile_printed is not None:
+                if printed_accum is None:
+                    printed_accum = np.zeros((pad_h, pad_w), dtype=np.float32)
+                printed_accum[y : y + effective_tile, x : x + effective_tile] += tile_printed * window
+            weight_accum[y : y + effective_tile, x : x + effective_tile] += window
+
+    denom = np.maximum(weight_accum, 1e-6)
+    cropped = np.clip((prob_accum / denom)[:orig_h, :orig_w], 0.0, 1.0)
+    prob_u8 = np.ascontiguousarray(np.round(cropped * 255.0).astype(np.uint8), dtype=np.uint8)
+
+    printed_u8: np.ndarray | None = None
+    if printed_accum is not None:
+        cropped_prt = np.clip((printed_accum / denom)[:orig_h, :orig_w], 0.0, 1.0)
+        printed_u8 = np.ascontiguousarray(np.round(cropped_prt * 255.0).astype(np.uint8), dtype=np.uint8)
+
+    return prob_u8, printed_u8
+
+
 def segment_handwriting(
     image: np.ndarray,
     tile_size: int = 512,
@@ -372,54 +456,17 @@ def segment_handwriting(
     (512 or 1024 px, ``overlap = 64`` px) with Hann blending weights and stitches back
     to exact original ``(H, W)`` dimensions.
     """
-    if image.dtype != np.uint8:
-        raise ValueError(f"Expected uint8 image, got {image.dtype}")
-    if image.ndim != 3 or image.shape[2] != 3:
-        raise ValueError(f"Expected 3-channel BGR image, got shape {image.shape}")
-    if not (0.1 <= threshold <= 0.9):
-        raise ValueError(f"threshold must be within [0.1, 0.9], got {threshold}")
-
-    active_backend = backend or load_segmentation_backend(model_path=model_path, device=device)
-
-    # For dynamic-input IS-Net on high-res pages (>= 1200 px), use 1024px tiles when the
-    # caller left default 512px so the network sees broader page layout context with fewer tiles.
-    effective_tile = tile_size
-    if (
-        isinstance(active_backend, OnnxSegmentationBackend)
-        and active_backend.fixed_h is None
-        and tile_size == 512
-        and min(image.shape[:2]) >= 1024
-    ):
-        effective_tile = 1024
-
-    padded, (orig_h, orig_w) = pad_to_min_tile_size(image, tile_size=effective_tile)
-    pad_h, pad_w = padded.shape[:2]
-
-    window = create_blending_window(tile_size=effective_tile, overlap=overlap)
-    prob_accum = np.zeros((pad_h, pad_w), dtype=np.float32)
-    weight_accum = np.zeros((pad_h, pad_w), dtype=np.float32)
-
-    y_starts = compute_tile_starts(pad_h, effective_tile, overlap)
-    x_starts = compute_tile_starts(pad_w, effective_tile, overlap)
-
-    for y in y_starts:
-        for x in x_starts:
-            tile = padded[y : y + effective_tile, x : x + effective_tile]
-            tile_prob = active_backend.predict_tile(tile)
-            if tile_prob.shape != (effective_tile, effective_tile):
-                raise RuntimeError(
-                    f"Segmentation backend returned shape {tile_prob.shape}, "
-                    f"expected {(effective_tile, effective_tile)}"
-                )
-            prob_accum[y : y + effective_tile, x : x + effective_tile] += tile_prob * window
-            weight_accum[y : y + effective_tile, x : x + effective_tile] += window
-
-    stitched = prob_accum / np.maximum(weight_accum, 1e-6)
-    cropped = np.clip(stitched[:orig_h, :orig_w], 0.0, 1.0)
-    prob_u8 = np.round(cropped * 255.0).astype(np.uint8)
-
+    prob_u8, _ = segment_handwriting_detailed(
+        image=image,
+        tile_size=tile_size,
+        overlap=overlap,
+        threshold=threshold,
+        backend=backend,
+        model_path=model_path,
+        device=device,
+    )
     if return_binary:
         cutoff = int(round(threshold * 255.0))
         return np.where(prob_u8 >= cutoff, 255, 0).astype(np.uint8)
 
-    return np.ascontiguousarray(prob_u8, dtype=np.uint8)
+    return prob_u8

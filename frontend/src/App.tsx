@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   createClearingJob,
   exportCanvasToA4,
@@ -12,10 +12,11 @@ import {
 } from './api/client';
 import { CompareSlider } from './components/CompareSlider';
 import { PipelineProgress } from './components/PipelineProgress';
+import { RegionSelector } from './components/RegionSelector';
 import { TouchupCanvas, type TouchupCanvasHandle } from './components/TouchupCanvas';
 import { UploadDropzone } from './components/UploadDropzone';
 
-type ViewerTab = 'compare' | 'touchup';
+type ViewerTab = 'compare' | 'regions' | 'touchup';
 
 function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -26,6 +27,27 @@ function triggerDownload(blob: Blob, filename: string): void {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function buildKeepMapFromJob(job: JobStatusResponse): Record<number, number[]> {
+  const map: Record<number, number[]> = {};
+  for (const page of job.results) {
+    map[page.page] = page.regions.filter((r) => r.action === 'keep').map((r) => r.id);
+  }
+  return map;
+}
+
+function sameKeepMaps(a: Record<number, number[]>, b: Record<number, number[]>): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const k of keys) {
+    const arrA = [...(a[Number(k)] || [])].sort((x, y) => x - y);
+    const arrB = [...(b[Number(k)] || [])].sort((x, y) => x - y);
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i++) {
+      if (arrA[i] !== arrB[i]) return false;
+    }
+  }
+  return true;
 }
 
 export function App() {
@@ -39,6 +61,7 @@ export function App() {
   // Post-upload fine-tuning controls
   const [tuneSensitivity, setTuneSensitivity] = useState<number>(0.45);
   const [tuneMode, setTuneMode] = useState<OutputMode>('color_clean');
+  const [keepRegionsMap, setKeepRegionsMap] = useState<Record<number, number[]>>({});
   const [reprocessing, setReprocessing] = useState<boolean>(false);
 
   const [job, setJob] = useState<JobStatusResponse | null>(null);
@@ -70,6 +93,7 @@ export function App() {
           setReprocessing(false);
           setTuneSensitivity(updated.sensitivity);
           setTuneMode(updated.mode);
+          setKeepRegionsMap(buildKeepMapFromJob(updated));
         } else if (updated.status === 'failed') {
           setReprocessing(false);
           setError(updated.error || 'Processing failed.');
@@ -92,6 +116,7 @@ export function App() {
     setTouchupStrokes(0);
     setTuneSensitivity(sensitivity);
     setTuneMode(mode);
+    setKeepRegionsMap({});
 
     try {
       const created = await createClearingJob({
@@ -124,16 +149,20 @@ export function App() {
     }
   };
 
-  const handleReprocess = async () => {
+  const handleReprocess = async (overrideKeepMap?: Record<number, number[]>) => {
     if (!job || reprocessing) return;
     setError(null);
     setReprocessing(true);
     setTouchupStrokes(0);
 
+    const sensitivityChanged = Math.abs(tuneSensitivity - job.sensitivity) > 0.001;
+    const nextKeep = overrideKeepMap ?? keepRegionsMap;
+
     try {
       const updated = await reprocessClearingJob(job.job_id, {
-        sensitivity: tuneSensitivity,
+        sensitivity: sensitivityChanged ? tuneSensitivity : undefined,
         mode: tuneMode,
+        keepRegions: sensitivityChanged ? undefined : nextKeep,
       });
       setJob(updated);
     } catch (err) {
@@ -150,12 +179,38 @@ export function App() {
     setViewerTab('compare');
     setTouchupStrokes(0);
     setReprocessing(false);
+    setKeepRegionsMap({});
   };
 
   const activePage = job?.results[activePageIndex] ?? null;
+  const serverKeepMap = useMemo(() => (job ? buildKeepMapFromJob(job) : {}), [job]);
+  const regionsDirty = job !== null && !sameKeepMaps(keepRegionsMap, serverKeepMap);
   const tuneDirty =
     job !== null &&
-    (Math.abs(tuneSensitivity - job.sensitivity) > 0.001 || tuneMode !== job.mode);
+    (Math.abs(tuneSensitivity - job.sensitivity) > 0.001 || tuneMode !== job.mode || regionsDirty);
+
+  const activeKeepSet = useMemo(() => {
+    if (!activePage) return new Set<number>();
+    return new Set<number>(keepRegionsMap[activePage.page] || []);
+  }, [activePage, keepRegionsMap]);
+
+  const toggleRegion = (regionId: number) => {
+    if (!activePage) return;
+    setKeepRegionsMap((prev) => {
+      const current = new Set(prev[activePage.page] || []);
+      if (current.has(regionId)) current.delete(regionId);
+      else current.add(regionId);
+      return { ...prev, [activePage.page]: Array.from(current) };
+    });
+  };
+
+  const setAllPageRegions = (action: 'erase' | 'keep') => {
+    if (!activePage) return;
+    setKeepRegionsMap((prev) => ({
+      ...prev,
+      [activePage.page]: action === 'keep' ? activePage.regions.map((r) => r.id) : [],
+    }));
+  };
 
   const handleExportA4 = async (format: OutputFormat) => {
     if (!job || !activePage) return;
@@ -163,7 +218,6 @@ export function App() {
     setError(null);
 
     try {
-      // Export directly from TouchupCanvas whenever user made manual edits (eraser, restore, pen, text)
       if (touchupRef.current && touchupStrokes > 0) {
         const canvasBlob = await touchupRef.current.exportBlob();
         if (canvasBlob) {
@@ -363,6 +417,16 @@ export function App() {
                     Compare Slider
                   </button>
                   <button
+                    id="tab-regions"
+                    type="button"
+                    role="tab"
+                    aria-selected={viewerTab === 'regions'}
+                    className={viewerTab === 'regions' ? 'active' : ''}
+                    onClick={() => setViewerTab('regions')}
+                  >
+                    Select Regions ({activePage.regions.length})
+                  </button>
+                  <button
                     id="tab-touchup"
                     type="button"
                     role="tab"
@@ -401,7 +465,6 @@ export function App() {
               </div>
             </div>
 
-            {/* Post-upload fine-tuning bar: skips Stages 1-3 and re-runs Stages 4-5 */}
             <div className="retune-bar" id="post-upload-retune-bar">
               <div className="retune-controls">
                 <div className="retune-field">
@@ -452,7 +515,7 @@ export function App() {
                 type="button"
                 className="btn btn-primary btn-compact"
                 disabled={!tuneDirty || reprocessing}
-                onClick={handleReprocess}
+                onClick={() => handleReprocess()}
               >
                 {reprocessing ? 'Re-applying…' : 'Re-apply Changes'}
               </button>
@@ -468,7 +531,23 @@ export function App() {
                 />
               )}
 
-              {/* Keep TouchupCanvas mounted while switching tabs so manual edits are preserved */}
+              {viewerTab === 'regions' && (
+                <RegionSelector
+                  originalUrl={activePage.original_url}
+                  pageNumber={activePage.page}
+                  imageWidth={activePage.image_width}
+                  imageHeight={activePage.image_height}
+                  regions={activePage.regions}
+                  keepIds={activeKeepSet}
+                  dirty={regionsDirty}
+                  applying={reprocessing}
+                  onToggleRegion={toggleRegion}
+                  onEraseAll={() => setAllPageRegions('erase')}
+                  onKeepAll={() => setAllPageRegions('keep')}
+                  onApply={() => handleReprocess(keepRegionsMap)}
+                />
+              )}
+
               <div
                 style={{
                   width: '100%',

@@ -194,11 +194,16 @@ def reprocess_existing_job(
     record.status = "processing"
     record.stage = "inpainting"
     record.progress = 58
-    record.sensitivity = payload.sensitivity
+    if payload.sensitivity is not None:
+        record.sensitivity = payload.sensitivity
     if payload.mode is not None:
         record.mode = payload.mode
     if payload.output_format is not None:
         record.output_format = payload.output_format
+    if payload.keep_regions is not None:
+        record.keep_regions = {
+            int(k): [int(v) for v in vals] for k, vals in payload.keep_regions.items()
+        }
     record.error = None
     storage.save_job(record)
 
@@ -207,6 +212,7 @@ def reprocess_existing_job(
         sensitivity=payload.sensitivity,
         mode=payload.mode,
         output_format=payload.output_format,
+        keep_regions=payload.keep_regions,
         settings=settings,
     )
     return record.to_status_response(api_prefix=settings.api_prefix)

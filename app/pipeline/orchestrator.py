@@ -13,7 +13,7 @@ from app.pipeline.s2_illumination import normalize_illumination
 from app.pipeline.s3_segment import (
     SegmentationBackend,
     load_segmentation_backend,
-    segment_handwriting,
+    segment_handwriting_detailed,
 )
 from app.pipeline.s4_inpaint import (
     InpaintingBackend,
@@ -34,6 +34,7 @@ class PagePipelineResult:
     dewarped_bgr: np.ndarray
     normalized_bgr: np.ndarray
     prob_mask: np.ndarray
+    printed_mask: np.ndarray | None
     dilated_mask: np.ndarray
     inpainted_bgr: np.ndarray
     cleaned_bgr: np.ndarray
@@ -107,7 +108,7 @@ class WorksheetPipeline:
 
         # Stage 3: Native-resolution overlapping tile handwriting segmentation
         _notify("segmentation", 55)
-        prob_mask = segment_handwriting(
+        prob_mask, printed_mask = segment_handwriting_detailed(
             normalized,
             tile_size=self.settings.tile_size,
             overlap=self.settings.tile_overlap,
@@ -115,7 +116,7 @@ class WorksheetPipeline:
             backend=self.segment_backend,
         )
 
-        # Stage 4: Mask dilation & LaMa inpainting
+        # Stage 4: Printed-rule protection, hysteresis mask dilation & LaMa inpainting
         _notify("inpainting", 80)
         inpainted, dilated_mask = inpaint_worksheet(
             normalized,
@@ -123,6 +124,7 @@ class WorksheetPipeline:
             threshold=sensitivity,
             dilation_iterations=self.settings.dilation_iterations,
             backend=self.inpaint_backend,
+            printed_mask=printed_mask,
         )
 
         # Stage 5: Print post-processing (color_clean / bw_print) & optional A4 layout
@@ -139,6 +141,7 @@ class WorksheetPipeline:
             dewarped_bgr=dewarped,
             normalized_bgr=normalized,
             prob_mask=prob_mask,
+            printed_mask=printed_mask,
             dilated_mask=dilated_mask,
             inpainted_bgr=inpainted,
             cleaned_bgr=cleaned,

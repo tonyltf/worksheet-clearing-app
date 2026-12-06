@@ -1,4 +1,4 @@
-"""Stage 4: Mask dilation and LaMa generative inpainting for line & background reconstruction."""
+"""Stage 4: Mask refinement, rule protection, region extraction, and LaMa inpainting."""
 
 from __future__ import annotations
 
@@ -16,19 +16,65 @@ from app.pipeline.s3_segment import (
 )
 
 
+def detect_printed_rules(image_bgr: np.ndarray) -> np.ndarray:
+    """Detect thin, straight, neutral-black horizontal/vertical printed rules.
+
+    Protects answer underlines, fill-in-the-blank box edges, section dividers, and table
+    grids from being mistakenly erased during handwriting segmentation and hysteresis.
+    """
+    h, w = image_bgr.shape[:2]
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    l_ch = lab[:, :, 0]
+    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+
+    neutral_dark = ((l_ch < 175.0) & (chroma < 14.0)).astype(np.uint8)
+
+    h_len = max(35, int(round(w * 0.042)))
+    v_len = max(45, int(round(h * 0.048)))
+
+    h_lines = cv2.morphologyEx(
+        neutral_dark,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1)),
+    )
+    v_lines = cv2.morphologyEx(
+        neutral_dark,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len)),
+    )
+    # Exclude thick dark bars (> 9px thick) so printed rules are strictly thin lines
+    thick_h = cv2.morphologyEx(
+        neutral_dark,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 9)),
+    )
+    thick_v = cv2.morphologyEx(
+        neutral_dark,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (9, v_len)),
+    )
+    rules = cv2.bitwise_or(cv2.subtract(h_lines, thick_h), cv2.subtract(v_lines, thick_v))
+    return (rules > 0).astype(np.uint8) * 255
+
+
 def refine_mask(
     prob_mask: np.ndarray,
     threshold: float = 0.45,
     dilation_iterations: int = 2,
     min_component_area: int | None = None,
     use_hysteresis: bool = True,
+    image_bgr: np.ndarray | None = None,
+    printed_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Threshold Stage 3 probability map with hysteresis stroke completion and 3x3 dilation.
+    """Threshold Stage 3 probability map with printed-rule protection, hysteresis, and dilation.
 
-    Uses dual-threshold hysteresis so partially detected handwritten strokes (e.g. thick
-    pencil or Chinese characters whose core exceeds ``threshold`` while adjacent edges sit
-    around ``0.55 * threshold``) are fully enclosed without adding isolated false positives
-    on printed text.
+    1. Guards straight printed underlines/box edges before hysteresis so hysteresis never
+       walks along an answer underline (while still allowing colored/crossing strokes at
+       intersections).
+    2. Uses dual-threshold hysteresis + optional ink-aware halo completion so detected
+       handwriting strokes are completely enclosed without dark fringes.
+    3. Protects high-confidence printed text glyphs from halo growth when IS-Net's printed
+       class map is available.
     """
     if prob_mask.dtype != np.uint8:
         raise ValueError(f"Expected uint8 probability mask, got {prob_mask.dtype}")
@@ -39,18 +85,46 @@ def refine_mask(
     if dilation_iterations < 0:
         raise ValueError("dilation_iterations must be >= 0")
 
-    high_cutoff = int(round(threshold * 255.0))
-    strong = prob_mask >= high_cutoff
+    h, w = prob_mask.shape
+    prob_work = prob_mask.copy()
 
+    protected_rules: np.ndarray | None = None
+    confident_printed: np.ndarray | None = None
+    l_ch: np.ndarray | None = None
+
+    if image_bgr is not None:
+        lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        l_ch = lab[:, :, 0]
+        chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+
+        rules_raw = detect_printed_rules(image_bgr)
+        rules_guard = (
+            cv2.dilate(
+                rules_raw,
+                cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+                iterations=1,
+            )
+            > 0
+        )
+        colored_crossing = (chroma > 15.0) & (l_ch < 230.0)
+        strong_hw_only = prob_mask > 220
+        if printed_mask is not None:
+            strong_hw_only = strong_hw_only & (printed_mask < 26)
+            confident_printed = (printed_mask > 184) & (prob_mask < 40)
+
+        protected_rules = rules_guard & (~colored_crossing) & (~strong_hw_only)
+        prob_work[protected_rules] = 0
+
+    high_cutoff = int(round(threshold * 255.0))
+    strong = prob_work >= high_cutoff
     if not np.any(strong):
         return np.zeros_like(prob_mask, dtype=np.uint8)
 
     if use_hysteresis:
-        low_cutoff = int(round(max(0.12, threshold * 0.55) * 255.0))
-        weak_u8 = (prob_mask >= low_cutoff).astype(np.uint8)
+        low_cutoff = int(round(max(0.12, threshold * 0.52) * 255.0))
+        weak_u8 = (prob_work >= low_cutoff).astype(np.uint8)
         num_w, labels_w = cv2.connectedComponents(weak_u8, connectivity=8)
         if num_w > 1:
-            # Keep only weak components that contain at least one confident strong pixel
             seed_labels = np.unique(labels_w[strong])
             seed_labels = seed_labels[seed_labels > 0]
             binary = (np.isin(labels_w, seed_labels)).astype(np.uint8) * 255
@@ -59,9 +133,7 @@ def refine_mask(
     else:
         binary = strong.astype(np.uint8) * 255
 
-    # On full-page scans (>= 500k px), drop isolated sub-12px noise specks so empty margins
-    # don't waste LaMa inference passes or erase punctuation dots.
-    h, w = binary.shape
+    # On full-page scans (>= 500k px), drop isolated sub-12px dust specks
     min_area = min_component_area if min_component_area is not None else (12 if h * w >= 500_000 else 0)
     if min_area > 0:
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
@@ -71,18 +143,134 @@ def refine_mask(
                 filtered[labels == lbl] = 255
         binary = filtered
 
-    if dilation_iterations == 0 or not np.any(binary):
+    if not np.any(binary):
         return np.ascontiguousarray(binary, dtype=np.uint8)
 
-    # On high-res scans (>= 1200px) where pencil/pen strokes are wider (6-12px), scale effective
-    # dilation slightly so dark anti-aliased stroke rims don't leak past the mask border.
+    # Ink-aware stroke halo completion on large pages: absorb immediately adjacent non-paper
+    # stroke fringe pixels within 3px while staying strictly out of printed rules & glyphs.
+    grown = binary
+    if l_ch is not None and dilation_iterations > 0 and max(h, w) >= 900:
+        any_ink = l_ch < 215.0
+        if protected_rules is not None:
+            any_ink = any_ink & (~protected_rules)
+        if confident_printed is not None:
+            any_ink = any_ink & (~confident_printed)
+
+        near_mask = (
+            cv2.dilate(
+                binary,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                iterations=1,
+            )
+            > 0
+        )
+        local_ink = ((any_ink & near_mask) | (binary > 0)).astype(np.uint8)
+        _, lbl_ink = cv2.connectedComponents(local_ink, connectivity=8)
+        ink_seeds = np.unique(lbl_ink[binary > 0])
+        ink_seeds = ink_seeds[ink_seeds > 0]
+        grown = (np.isin(lbl_ink, ink_seeds)).astype(np.uint8) * 255
+
+    if dilation_iterations == 0:
+        return np.ascontiguousarray(grown, dtype=np.uint8)
+
     effective_iters = dilation_iterations
     if max(h, w) >= 1200 and dilation_iterations >= 2:
         effective_iters = dilation_iterations + 1
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    dilated = cv2.dilate(binary, kernel, iterations=effective_iters)
+    dilated = cv2.dilate(grown, kernel, iterations=effective_iters)
+
+    if confident_printed is not None:
+        dilated[confident_printed] = 0
+
+    if protected_rules is not None:
+        # Allow dilation across a printed rule ONLY right where strong handwriting crosses it
+        rule_cross = (
+            cv2.dilate(
+                binary,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+                iterations=1,
+            )
+            > 0
+        )
+        dilated[protected_rules & (~rule_cross)] = 0
+
     return np.ascontiguousarray(dilated, dtype=np.uint8)
+
+
+def extract_mask_regions(
+    dilated_mask: np.ndarray,
+    keep_ids: set[int] | None = None,
+) -> tuple[list[dict[str, object]], np.ndarray]:
+    """Group nearby detected handwriting strokes into clickable worksheet sections.
+
+    Returns:
+        Tuple of ``(regions_list, label_map_uint16)`` where each region dict has keys
+        ``id, x, y, width, height, area, action`` and ``label_map`` assigns every masked
+        pixel to its integer ``region_id`` (``0`` for background).
+    """
+    h, w = dilated_mask.shape[:2]
+    if not np.any(dilated_mask):
+        return [], np.zeros((h, w), dtype=np.uint16)
+
+    keep_set = keep_ids or set()
+    # Group nearby strokes belonging to the same handwritten word/answer/circle
+    group_k = max(15, min(33, int(round(w * 0.022)) | 1))
+    grouped = cv2.dilate(
+        (dilated_mask > 127).astype(np.uint8) * 255,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (group_k, group_k)),
+        iterations=1,
+    )
+
+    num_labels, raw_labels, stats, _ = cv2.connectedComponentsWithStats(grouped, connectivity=8)
+
+    # Collect non-empty regions, ordered top-to-bottom then left-to-right for stable IDs
+    raw_entries: list[tuple[int, int, int, int, int, int]] = []
+    for lbl in range(1, num_labels):
+        comp_pixels = (raw_labels == lbl) & (dilated_mask > 127)
+        ys, xs = np.nonzero(comp_pixels)
+        if ys.size == 0:
+            continue
+        x1, x2 = int(xs.min()), int(xs.max())
+        y1, y2 = int(ys.min()), int(ys.max())
+        bw = x2 - x1 + 1
+        bh = y2 - y1 + 1
+        raw_entries.append((lbl, x1, y1, bw, bh, int(ys.size)))
+
+    raw_entries.sort(key=lambda item: (item[2] // max(1, h // 12), item[1]))
+
+    label_map = np.zeros((h, w), dtype=np.uint16)
+    regions: list[dict[str, object]] = []
+    for new_id, (orig_lbl, x, y, bw, bh, area) in enumerate(raw_entries, start=1):
+        label_map[(raw_labels == orig_lbl) & (dilated_mask > 127)] = new_id
+        regions.append(
+            {
+                "id": new_id,
+                "x": x,
+                "y": y,
+                "width": bw,
+                "height": bh,
+                "area": area,
+                "action": "keep" if new_id in keep_set else "erase",
+            }
+        )
+
+    return regions, label_map
+
+
+def apply_keep_regions(
+    dilated_mask: np.ndarray,
+    label_map: np.ndarray,
+    keep_ids: set[int] | list[int],
+) -> np.ndarray:
+    """Zero out pixels belonging to user-selected ``keep_ids`` so they stay untouched."""
+    keep_set = {int(rid) for rid in keep_ids}
+    if not keep_set:
+        return dilated_mask.copy()
+    filtered = dilated_mask.copy()
+    keep_pixels = np.isin(label_map, list(keep_set))
+    filtered[keep_pixels] = 0
+    return np.ascontiguousarray(filtered, dtype=np.uint8)
 
 
 class InpaintingBackend(ABC):
@@ -91,6 +279,54 @@ class InpaintingBackend(ABC):
     @abstractmethod
     def inpaint(self, image_bgr: np.ndarray, binary_mask: np.ndarray) -> np.ndarray:
         """Reconstruct masked regions in ``image_bgr`` (HxWx3) using ``binary_mask`` (HxW)."""
+
+
+def _fill_isolated_paper_strokes(
+    image_bgr: np.ndarray,
+    binary_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Separate masked components sitting purely on clean white paper from those touching print.
+
+    Strokes isolated on blank paper are filled with smooth local paper background (preventing
+    dark ink ghosts and avoiding redundant LaMa passes), while every stroke touching printed
+    text, underlines, or boxes is returned in ``remaining_mask`` for LaMa reconstruction.
+    """
+    h, w = binary_mask.shape[:2]
+    if max(h, w) < 600:
+        return image_bgr.copy(), binary_mask.copy()
+
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
+    unmasked_dark = (lab[:, :, 0] < 185) & (binary_mask == 0)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
+    paper_fill_mask = np.zeros_like(binary_mask)
+    remaining_mask = np.zeros_like(binary_mask)
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
+    for lbl in range(1, num_labels):
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        x1, y1 = max(0, x - 4), max(0, y - 4)
+        x2, y2 = min(w, x + bw + 4), min(h, y + bh + 4)
+
+        comp = (labels[y1:y2, x1:x2] == lbl).astype(np.uint8) * 255
+        ring = (cv2.dilate(comp, ring_kernel, iterations=1) > 0) & (comp == 0)
+        dark_touch = int(np.count_nonzero(ring & unmasked_dark[y1:y2, x1:x2]))
+        if dark_touch <= 4:
+            paper_fill_mask[y1:y2, x1:x2][comp > 0] = 255
+        else:
+            remaining_mask[y1:y2, x1:x2][comp > 0] = 255
+
+    working = image_bgr.copy()
+    if np.any(paper_fill_mask):
+        bg_est = cv2.medianBlur(cv2.dilate(working, np.ones((9, 9), dtype=np.uint8)), 31)
+        alpha = cv2.GaussianBlur(paper_fill_mask.astype(np.float32) / 255.0, (3, 3), 0)[:, :, None]
+        blended = working.astype(np.float32) * (1.0 - alpha) + bg_est.astype(np.float32) * alpha
+        working = np.clip(np.round(blended), 0, 255).astype(np.uint8)
+
+    return working, remaining_mask
 
 
 def _cluster_mask_boxes(
@@ -113,7 +349,6 @@ def _cluster_mask_boxes(
         y2 = min(h, y + bh + context_pad)
         raw_boxes.append([x1, y1, x2, y2])
 
-    # Sort top-to-bottom, left-to-right and greedily pack nearby strokes into 512x512 windows
     raw_boxes.sort(key=lambda b: (b[1] // (tile_size // 2), b[0]))
     clusters: list[list[int]] = []
 
@@ -135,14 +370,7 @@ def _cluster_mask_boxes(
 
 
 class OnnxLamaBackend(InpaintingBackend):
-    """Native-resolution LaMa ONNX inpainting (Carve/LaMa-ONNX 512x512 fp32).
-
-    Never downscales high-resolution worksheets:
-    - Packs sparse handwriting strokes into minimal 512x512 native-resolution patches (or
-      overlapping 512x512 tiles for clusters larger than 512px) so CPU inference is fast while
-      keeping every pixel at 1:1 native resolution.
-    - Composites strictly inside the mask so unmasked printed text stays pixel-exact.
-    """
+    """Native-resolution LaMa ONNX inpainting (Carve/LaMa-ONNX 512x512 fp32)."""
 
     def __init__(
         self,
@@ -228,23 +456,30 @@ class OnnxLamaBackend(InpaintingBackend):
         if not np.any(binary_mask):
             return image_bgr.copy()
 
-        orig_h, orig_w = image_bgr.shape[:2]
-        if orig_h <= self.tile_size and orig_w <= self.tile_size:
-            cropped = self._inpaint_tiled_region(image_bgr, binary_mask)
+        # Fill strokes sitting purely on blank white paper first, reserving LaMa for strokes
+        # touching printed underlines, boxes, or text (ghost-free + faster on CPU).
+        working_img, lama_mask = _fill_isolated_paper_strokes(image_bgr, binary_mask)
+        if not np.any(lama_mask):
             mask_bool = (binary_mask > 127)[:, :, np.newaxis]
-            return np.ascontiguousarray(np.where(mask_bool, cropped, image_bgr), dtype=np.uint8)
+            return np.ascontiguousarray(np.where(mask_bool, working_img, image_bgr), dtype=np.uint8)
 
-        # Count how many 512x512 passes a tight grid vs clustered ROI patches would require
+        orig_h, orig_w = working_img.shape[:2]
+        if orig_h <= self.tile_size and orig_w <= self.tile_size:
+            cropped = self._inpaint_tiled_region(working_img, lama_mask)
+            mask_bool = (lama_mask > 127)[:, :, np.newaxis]
+            final = np.where(mask_bool, cropped, working_img)
+            return np.ascontiguousarray(final, dtype=np.uint8)
+
         y_starts = compute_tile_starts(orig_h, self.tile_size, self.overlap)
         x_starts = compute_tile_starts(orig_w, self.tile_size, self.overlap)
         non_empty_grid_tiles = sum(
             1
             for y in y_starts
             for x in x_starts
-            if np.any(binary_mask[y : y + self.tile_size, x : x + self.tile_size] > 127)
+            if np.any(lama_mask[y : y + self.tile_size, x : x + self.tile_size] > 127)
         )
 
-        clusters = _cluster_mask_boxes(binary_mask, tile_size=self.tile_size, context_pad=40)
+        clusters = _cluster_mask_boxes(lama_mask, tile_size=self.tile_size, context_pad=40)
         cluster_passes = sum(
             len(compute_tile_starts(max(self.tile_size, y2 - y1), self.tile_size, self.overlap))
             * len(compute_tile_starts(max(self.tile_size, x2 - x1), self.tile_size, self.overlap))
@@ -252,11 +487,11 @@ class OnnxLamaBackend(InpaintingBackend):
         )
 
         if non_empty_grid_tiles <= cluster_passes:
-            cropped = self._inpaint_tiled_region(image_bgr, binary_mask)
-            mask_bool = (binary_mask > 127)[:, :, np.newaxis]
-            return np.ascontiguousarray(np.where(mask_bool, cropped, image_bgr), dtype=np.uint8)
+            cropped = self._inpaint_tiled_region(working_img, lama_mask)
+            mask_bool = (lama_mask > 127)[:, :, np.newaxis]
+            return np.ascontiguousarray(np.where(mask_bool, cropped, working_img), dtype=np.uint8)
 
-        canvas = image_bgr.copy()
+        canvas = working_img.copy()
         for x1, y1, x2, y2 in clusters:
             bw, bh = x2 - x1, y2 - y1
             if bw <= self.tile_size and bh <= self.tile_size:
@@ -268,20 +503,20 @@ class OnnxLamaBackend(InpaintingBackend):
                 py2 = min(orig_h, py1 + self.tile_size)
 
                 patch_img = canvas[py1:py2, px1:px2]
-                patch_msk = binary_mask[py1:py2, px1:px2]
+                patch_msk = lama_mask[py1:py2, px1:px2]
                 inpainted_patch = self._inpaint_tiled_region(patch_img, patch_msk)
 
                 sub_msk = (patch_msk > 127)[:, :, np.newaxis]
                 canvas[py1:py2, px1:px2] = np.where(sub_msk, inpainted_patch, patch_img)
             else:
                 roi_img = canvas[y1:y2, x1:x2]
-                roi_msk = binary_mask[y1:y2, x1:x2]
+                roi_msk = lama_mask[y1:y2, x1:x2]
                 inpainted_roi = self._inpaint_tiled_region(roi_img, roi_msk)
                 sub_msk = (roi_msk > 127)[:, :, np.newaxis]
                 canvas[y1:y2, x1:x2] = np.where(sub_msk, inpainted_roi, roi_img)
 
-        mask_bool = (binary_mask > 127)[:, :, np.newaxis]
-        result = np.where(mask_bool, canvas, image_bgr)
+        mask_bool = (lama_mask > 127)[:, :, np.newaxis]
+        result = np.where(mask_bool, canvas, working_img)
         return np.ascontiguousarray(result, dtype=np.uint8)
 
 
@@ -305,11 +540,7 @@ class SimpleLamaBackend(InpaintingBackend):
 
 
 class LinePreservingOpenCVBackend(InpaintingBackend):
-    """Structure-aware OpenCV fallback inpainter when neural LaMa weights are unavailable.
-
-    Runs OpenCV Telea inpainting and then bridges broken horizontal/vertical printed lines
-    (such as answer underlines and table grids) across narrow masked crossings.
-    """
+    """Structure-aware OpenCV fallback inpainter when neural LaMa weights are unavailable."""
 
     def __init__(self, inpaint_radius: int = 3, max_line_gap: int = 36) -> None:
         self.inpaint_radius = inpaint_radius
@@ -322,7 +553,6 @@ class LinePreservingOpenCVBackend(InpaintingBackend):
         binary_mask: np.ndarray,
         axis: Literal["horizontal", "vertical"],
     ) -> np.ndarray:
-        """Restore continuous straight printed lines broken by a narrow crossing mask."""
         result = inpainted_bgr.copy()
         mask_bool = binary_mask > 127
         if axis == "vertical":
@@ -377,12 +607,17 @@ class LinePreservingOpenCVBackend(InpaintingBackend):
         if not np.any(binary_mask):
             return image_bgr.copy()
 
-        telea = cv2.inpaint(image_bgr, binary_mask, self.inpaint_radius, cv2.INPAINT_TELEA)
-        reconstructed = self._bridge_axis_lines(image_bgr, telea, binary_mask, axis="horizontal")
-        reconstructed = self._bridge_axis_lines(image_bgr, reconstructed, binary_mask, axis="vertical")
+        working_img, rem_mask = _fill_isolated_paper_strokes(image_bgr, binary_mask)
+        if not np.any(rem_mask):
+            mask_bool = (binary_mask > 127)[:, :, np.newaxis]
+            return np.ascontiguousarray(np.where(mask_bool, working_img, image_bgr), dtype=np.uint8)
 
-        mask_bool = (binary_mask > 127)[:, :, np.newaxis]
-        return np.ascontiguousarray(np.where(mask_bool, reconstructed, image_bgr), dtype=np.uint8)
+        telea = cv2.inpaint(working_img, rem_mask, self.inpaint_radius, cv2.INPAINT_TELEA)
+        reconstructed = self._bridge_axis_lines(working_img, telea, rem_mask, axis="horizontal")
+        reconstructed = self._bridge_axis_lines(working_img, reconstructed, rem_mask, axis="vertical")
+
+        mask_bool = (rem_mask > 127)[:, :, np.newaxis]
+        return np.ascontiguousarray(np.where(mask_bool, reconstructed, working_img), dtype=np.uint8)
 
 
 def load_inpainting_backend(
@@ -421,6 +656,7 @@ def inpaint_worksheet(
     backend_preference: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto",
     device: Literal["cpu", "cuda"] = "cpu",
     mask_is_binary: bool = False,
+    printed_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Dilate the Stage 3 mask and run LaMa inpainting to erase handwriting and restore lines."""
     if image.dtype != np.uint8:
@@ -439,6 +675,8 @@ def inpaint_worksheet(
             prob_mask,
             threshold=threshold,
             dilation_iterations=dilation_iterations,
+            image_bgr=image,
+            printed_mask=printed_mask,
         )
 
     active_backend = backend or load_inpainting_backend(
