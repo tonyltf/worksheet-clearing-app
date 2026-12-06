@@ -51,6 +51,7 @@ export interface ReprocessJobOptions {
   mode?: OutputMode;
   outputFormat?: OutputFormat;
   keepRegions?: Record<number, number[]>;
+  page?: number;
 }
 
 export interface HealthResponse {
@@ -107,6 +108,7 @@ export async function reprocessClearingJob(
   if (options.mode !== undefined) body.mode = options.mode;
   if (options.outputFormat !== undefined) body.output_format = options.outputFormat;
   if (options.keepRegions !== undefined) body.keep_regions = options.keepRegions;
+  if (options.page !== undefined) body.page = options.page;
 
   const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/reprocess`, {
     method: 'POST',

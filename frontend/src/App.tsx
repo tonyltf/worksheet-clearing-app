@@ -62,6 +62,7 @@ export function App() {
   // Post-upload fine-tuning controls
   const [tuneSensitivity, setTuneSensitivity] = useState<number>(0.45);
   const [tuneMode, setTuneMode] = useState<OutputMode>('color_clean');
+  const [retuneScope, setRetuneScope] = useState<'current' | 'all'>('current');
   const [keepRegionsMap, setKeepRegionsMap] = useState<Record<number, number[]>>({});
   const [reprocessing, setReprocessing] = useState<boolean>(false);
 
@@ -150,7 +151,10 @@ export function App() {
     }
   };
 
-  const handleReprocess = async (overrideKeepMap?: Record<number, number[]>) => {
+  const handleReprocess = async (
+    overrideKeepMap?: Record<number, number[]>,
+    forcePageNumber?: number,
+  ) => {
     if (!job || reprocessing) return;
     setError(null);
     setReprocessing(true);
@@ -158,12 +162,17 @@ export function App() {
 
     const sensitivityChanged = Math.abs(tuneSensitivity - job.sensitivity) > 0.001;
     const nextKeep = overrideKeepMap ?? keepRegionsMap;
+    const currentPageNum = job.results[activePageIndex]?.page;
+    const targetPage =
+      forcePageNumber ??
+      (job.results.length > 1 && retuneScope === 'current' ? currentPageNum : undefined);
 
     try {
       const updated = await reprocessClearingJob(job.job_id, {
         sensitivity: sensitivityChanged ? tuneSensitivity : undefined,
         mode: tuneMode,
         keepRegions: sensitivityChanged ? undefined : nextKeep,
+        page: targetPage,
       });
       setJob(updated);
     } catch (err) {
@@ -532,6 +541,30 @@ export function App() {
                     </button>
                   </div>
                 </div>
+
+                {job.results.length > 1 && (
+                  <div className="retune-field">
+                    <span className="control-label">Apply To</span>
+                    <div className="segmented" role="group" aria-label="Reprocess page scope">
+                      <button
+                        id="retune-scope-current"
+                        type="button"
+                        className={retuneScope === 'current' ? 'active' : ''}
+                        onClick={() => setRetuneScope('current')}
+                      >
+                        This Page (P{activePage.page})
+                      </button>
+                      <button
+                        id="retune-scope-all"
+                        type="button"
+                        className={retuneScope === 'all' ? 'active' : ''}
+                        onClick={() => setRetuneScope('all')}
+                      >
+                        All {job.results.length} Pages
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <button
@@ -541,7 +574,11 @@ export function App() {
                 disabled={!tuneDirty || reprocessing}
                 onClick={() => handleReprocess()}
               >
-                {reprocessing ? 'Re-applying…' : 'Re-apply Changes'}
+                {reprocessing
+                  ? 'Re-applying…'
+                  : job.results.length > 1 && retuneScope === 'current'
+                    ? `Re-apply to P${activePage.page}`
+                    : 'Re-apply Changes'}
               </button>
             </div>
 
@@ -568,7 +605,7 @@ export function App() {
                   onToggleRegion={toggleRegion}
                   onEraseAll={() => setAllPageRegions('erase')}
                   onKeepAll={() => setAllPageRegions('keep')}
-                  onApply={() => handleReprocess(keepRegionsMap)}
+                  onApply={() => handleReprocess(keepRegionsMap, activePage.page)}
                 />
               )}
 

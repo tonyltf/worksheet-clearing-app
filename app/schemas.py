@@ -45,12 +45,17 @@ class JobCreateResponse(BaseModel):
 
 
 class JobReprocessRequest(BaseModel):
-    """Request body for re-tuning sensitivity, mode, or per-region keep/erase selections."""
+    """Request body for re-tuning sensitivity, mode, or per-region keep/erase selections.
+
+    When ``page`` is provided (1-indexed), only that page is reprocessed; otherwise all pages
+    in the job are reprocessed.
+    """
 
     sensitivity: float | None = Field(default=None, ge=0.1, le=0.9)
     mode: OutputMode | None = None
     output_format: OutputFormat | None = None
     keep_regions: dict[int, list[int]] | None = None
+    page: int | None = Field(default=None, ge=1)
 
 
 class JobStatusResponse(BaseModel):

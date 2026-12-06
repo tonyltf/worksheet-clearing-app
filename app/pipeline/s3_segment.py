@@ -82,6 +82,7 @@ class OnnxSegmentationBackend(SegmentationBackend):
         device: Literal["cpu", "cuda"] = "cpu",
         normalize_mode: Literal["auto", "isnet", "zero_one", "imagenet"] = "auto",
         fuse_chromatic_pen: bool = True,
+        intra_op_num_threads: int = 0,
     ) -> None:
         import onnxruntime as ort
 
@@ -97,6 +98,8 @@ class OnnxSegmentationBackend(SegmentationBackend):
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if intra_op_num_threads > 0:
+            sess_opts.intra_op_num_threads = intra_op_num_threads
         self.session = ort.InferenceSession(
             str(self.model_path), sess_options=sess_opts, providers=providers
         )
@@ -356,6 +359,7 @@ def pad_to_tile_multiple(image: np.ndarray, tile_size: int) -> tuple[np.ndarray,
 def load_segmentation_backend(
     model_path: str | Path | None = None,
     device: Literal["cpu", "cuda"] = "cpu",
+    intra_op_num_threads: int = 0,
 ) -> SegmentationBackend:
     """Instantiate the appropriate segmentation backend based on available model weights."""
     if model_path is not None:
@@ -363,7 +367,9 @@ def load_segmentation_backend(
         if path.exists():
             suffix = path.suffix.lower()
             if suffix == ".onnx":
-                return OnnxSegmentationBackend(path, device=device)
+                return OnnxSegmentationBackend(
+                    path, device=device, intra_op_num_threads=intra_op_num_threads
+                )
             if suffix in {".pt", ".pth"}:
                 return TorchSegmentationBackend(path, device=device)
     return HeuristicHandwritingBackend()

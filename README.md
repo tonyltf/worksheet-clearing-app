@@ -63,13 +63,21 @@ Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
 | --- | --- | --- |
 | `DEVICE` | `cpu` | Inference device: `cpu` or `cuda` (install `onnxruntime-gpu` for NVIDIA CUDA acceleration) |
 | `INPAINT_BACKEND` | `auto` | `auto` (uses LaMa ONNX if present), `onnx`, `simple_lama`, or `opencv` (fast ~1–2 s CPU fallback with line bridging) |
-| `QUEUE_MODE` | `inline` | `inline` (single-process background executor) or `redis` (decoupled Redis queue + `python -m app.worker.tasks`) |
+| `QUEUE_MODE` | `inline` | `inline` (single-process multi-page thread pool) or `redis` (horizontal page-level fan-out/fan-in across workers) |
+| `PAGE_CONCURRENCY` | `2` | Pages processed concurrently inside `uvicorn` when `QUEUE_MODE=inline` (shares 1 ONNX model copy in RAM) |
+| `ORT_INTRA_OP_NUM_THREADS` | `0` | ONNX Runtime CPU threads per session (`0` = auto-balanced across `PAGE_CONCURRENCY` in inline mode) |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URI when `QUEUE_MODE=redis` |
 | `TILE_SIZE` | `512` | Base tile size (`512` or `1024`; dynamic IS-Net auto-uses `1024` on pages `>= 1024 px`) |
 | `TILE_OVERLAP` | `64` | Overlap in pixels between adjacent tiles |
 | `PDF_RENDER_DPI` | `300.0` | Rasterization DPI for uploaded multi-page PDFs |
 | `MAX_PDF_PAGES` | `30` | Maximum pages expanded per upload batch |
 | `MAX_PDF_UPLOAD_BYTES` | `52428800` | Max PDF upload size (50 MB; images are capped at 20 MB each) |
+
+**Horizontal scaling for multi-page PDFs (`QUEUE_MODE=redis`):**
+```bash
+# Scale to 4 parallel workers across pages of the same multi-page PDF
+docker compose up --build --scale worker=4
+```
 
 **Fast CPU-only mode** (keeps full IS-Net ONNX segmentation, runs ~50× faster Stage 4 on CPU):
 ```bash

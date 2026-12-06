@@ -30,13 +30,26 @@ class Settings(BaseSettings):
     segment_model_path: Path | None = None
     lama_model_path: Path | None = None
 
-    # Inference settings
+    # Inference & scaling settings
     device: Literal["cpu", "cuda"] = "cpu"
     tile_size: int = Field(default=512, ge=256, le=2048)
     tile_overlap: int = Field(default=64, ge=16, le=256)
     default_sensitivity: float = Field(default=0.45, ge=0.1, le=0.9)
     dilation_iterations: int = Field(default=2, ge=1, le=4)
     inpaint_backend: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto"
+    page_concurrency: int = Field(default=2, ge=1, le=16)
+    ort_intra_op_num_threads: int = Field(default=0, ge=0, le=64)
+
+    def resolve_ort_threads(self) -> int:
+        """Compute balanced ONNX Runtime intra-op CPU threads per session (0 = ORT default)."""
+        if self.ort_intra_op_num_threads > 0:
+            return self.ort_intra_op_num_threads
+        if self.queue_mode == "inline" and self.page_concurrency > 1:
+            import os
+
+            cpu_count = os.cpu_count() or 2
+            return max(1, cpu_count // self.page_concurrency)
+        return 0
 
     # Upload & export limits
     max_upload_bytes: int = 20 * 1024 * 1024  # 20 MB per image file

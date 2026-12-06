@@ -30,6 +30,7 @@ services:
       redis:
         condition: service_healthy
 
+  # Scale horizontally for multi-page PDFs: docker compose up --build --scale worker=4
   worker:
     build:
       context: .
@@ -42,6 +43,7 @@ services:
       MODELS_DIR: /app/models
       QUEUE_MODE: redis
       DEVICE: cpu
+      ORT_INTRA_OP_NUM_THREADS: "0"
     volumes:
       - worksheet_storage:/data/storage
       - ./models:/app/models:ro

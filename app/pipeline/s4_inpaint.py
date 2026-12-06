@@ -378,6 +378,7 @@ class OnnxLamaBackend(InpaintingBackend):
         device: Literal["cpu", "cuda"] = "cpu",
         tile_size: int = 512,
         overlap: int = 64,
+        intra_op_num_threads: int = 0,
     ) -> None:
         import onnxruntime as ort
 
@@ -393,6 +394,8 @@ class OnnxLamaBackend(InpaintingBackend):
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if intra_op_num_threads > 0:
+            sess_opts.intra_op_num_threads = intra_op_num_threads
         self.session = ort.InferenceSession(
             str(self.model_path), sess_options=sess_opts, providers=providers
         )
@@ -624,6 +627,7 @@ def load_inpainting_backend(
     model_path: str | Path | None = None,
     backend_preference: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto",
     device: Literal["cpu", "cuda"] = "cpu",
+    intra_op_num_threads: int = 0,
 ) -> InpaintingBackend:
     """Resolve and instantiate the LaMa ONNX, simple-lama, or OpenCV fallback backend."""
     if backend_preference == "opencv":
@@ -632,7 +636,7 @@ def load_inpainting_backend(
     if backend_preference in ("auto", "onnx") and model_path is not None:
         path = Path(model_path)
         if path.exists():
-            return OnnxLamaBackend(path, device=device)
+            return OnnxLamaBackend(path, device=device, intra_op_num_threads=intra_op_num_threads)
         if backend_preference == "onnx":
             raise FileNotFoundError(f"Requested ONNX LaMa weights not found: {path}")
 

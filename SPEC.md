@@ -133,8 +133,8 @@ worksheet-clearing-app/
 ```
 
 ### `POST /api/v1/jobs/{job_id}/reprocess`
-- **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), and `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched).
-- **Response (`202 Accepted`):** Updated `JobStatusResponse` (reuses cached Stage 2 & 3 intermediates, skips Stages 1–3, and increments `revision` on completion).
+- **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched), and optional `page` (`1`-indexed integer to update **only that single page**, or omitted to update all pages in parallel).
+- **Response (`202 Accepted`):** Updated `JobStatusResponse` (reuses cached Stage 2 & 3 intermediates, skips Stages 1–3, fans out per-page in Redis mode or runs concurrently via `PAGE_CONCURRENCY` in inline mode, and increments `revision` on completion).
 
 ### `POST /api/v1/jobs/{job_id}/pages/{page}/touchup`
 - **Request:** `multipart/form-data` with `file` (PNG exported from HTML5 Canvas).

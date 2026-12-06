@@ -1,11 +1,13 @@
-"""Async job queue consumer (Redis BLPOP worker, Celery task, and inline dev executor)."""
+"""Async job queue consumer with in-process multi-page parallelism and Redis page fan-out/fan-in."""
 
 from __future__ import annotations
 
+import json
 import logging
 import signal
 import sys
-from concurrent.futures import Future, ThreadPoolExecutor
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 import cv2
 import numpy as np
@@ -13,7 +15,7 @@ import redis
 from celery import Celery
 
 from app.config import Settings, get_settings
-from app.pipeline.orchestrator import WorksheetPipeline
+from app.pipeline.orchestrator import ProgressCallback, WorksheetPipeline
 from app.pipeline.s1_dewarp import load_image_with_exif
 from app.pipeline.s4_inpaint import (
     apply_keep_regions,
@@ -28,8 +30,9 @@ from app.storage import JobStorage
 logger = logging.getLogger(__name__)
 
 # Shared pipeline & inline thread pool for single-process development/testing
-_INLINE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="worksheet-worker")
+_INLINE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="worksheet-job")
 _SHARED_PIPELINE: WorksheetPipeline | None = None
+_PIPELINE_LOCK = threading.Lock()
 
 # Optional Celery app for production Celery deployments
 _default_settings = get_settings()
@@ -43,9 +46,10 @@ celery_app = Celery(
 def get_shared_pipeline(settings: Settings) -> WorksheetPipeline:
     """Return a cached WorksheetPipeline instance so ONNX sessions stay warm across jobs."""
     global _SHARED_PIPELINE
-    if _SHARED_PIPELINE is None or _SHARED_PIPELINE.settings != settings:
-        _SHARED_PIPELINE = WorksheetPipeline(settings=settings)
-    return _SHARED_PIPELINE
+    with _PIPELINE_LOCK:
+        if _SHARED_PIPELINE is None or _SHARED_PIPELINE.settings != settings:
+            _SHARED_PIPELINE = WorksheetPipeline(settings=settings)
+        return _SHARED_PIPELINE
 
 
 def _encode_u16_png(label_map: np.ndarray) -> bytes:
@@ -55,12 +59,185 @@ def _encode_u16_png(label_map: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
+def _build_job_pdf(job_id: str, total_pages: int, storage: JobStorage) -> str | None:
+    """Assemble page_1_clean.png..page_N_clean.png into a single multi-page A4 PDF."""
+    cleaned_pages_bgr = []
+    for idx in range(1, total_pages + 1):
+        clean_path = storage.resolve_output_file(job_id, f"page_{idx}_clean.png")
+        if clean_path is None:
+            continue
+        img = cv2.imread(str(clean_path), cv2.IMREAD_COLOR)
+        if img is not None:
+            cleaned_pages_bgr.append(img)
+
+    if not cleaned_pages_bgr:
+        return None
+    pdf_name = "cleaned_worksheet.pdf"
+    storage.save_output_bytes(job_id, pdf_name, export_pdf_bytes(cleaned_pages_bgr))
+    return pdf_name
+
+
+def process_single_page(
+    job_id: str,
+    page_index: int,
+    record: JobRecord,
+    settings: Settings,
+    pipeline: WorksheetPipeline,
+    progress_callback: ProgressCallback | None = None,
+) -> PageResult:
+    """Run all 5 pipeline stages on a single 1-indexed page and persist its artifacts."""
+    storage = JobStorage(settings)
+    input_filename = record.input_files[page_index - 1]
+    input_path = storage.inputs_dir(job_id) / input_filename
+    image_bgr = load_image_with_exif(input_path)
+
+    page_result = pipeline.process_page(
+        image_bgr=image_bgr,
+        mode=record.mode,
+        sensitivity=record.sensitivity,
+        auto_dewarp=record.auto_dewarp,
+        fit_a4=record.fit_a4,
+        margin_mm=record.margin_mm,
+        progress_callback=progress_callback,
+    )
+
+    orig_name = f"page_{page_index}_orig.png"
+    mask_name = f"page_{page_index}_mask.png"
+    clean_name = f"page_{page_index}_clean.png"
+    norm_name = f"page_{page_index}_norm.png"
+    prob_name = f"page_{page_index}_prob.png"
+    printed_name = f"page_{page_index}_printed.png"
+    labels_name = f"page_{page_index}_region_labels.png"
+
+    region_dicts, label_map = extract_mask_regions(page_result.dilated_mask)
+    regions = [DetectedRegion.model_validate(item) for item in region_dicts]
+
+    storage.save_output_bytes(job_id, orig_name, export_png_bytes(page_result.dewarped_bgr))
+    storage.save_output_bytes(job_id, mask_name, export_png_bytes(page_result.dilated_mask))
+    storage.save_output_bytes(job_id, clean_name, export_png_bytes(page_result.cleaned_bgr))
+    storage.save_output_bytes(job_id, norm_name, export_png_bytes(page_result.normalized_bgr))
+    storage.save_output_bytes(job_id, prob_name, export_png_bytes(page_result.prob_mask))
+    storage.save_output_bytes(job_id, labels_name, _encode_u16_png(label_map))
+    if page_result.printed_mask is not None:
+        storage.save_output_bytes(job_id, printed_name, export_png_bytes(page_result.printed_mask))
+
+    h, w = page_result.dewarped_bgr.shape[:2]
+    return PageResult(
+        page=page_index,
+        original_url=f"{settings.api_prefix}/jobs/{job_id}/files/{orig_name}",
+        mask_url=f"{settings.api_prefix}/jobs/{job_id}/files/{mask_name}",
+        cleaned_url=f"{settings.api_prefix}/jobs/{job_id}/files/{clean_name}",
+        image_width=w,
+        image_height=h,
+        regions=regions,
+    )
+
+
+def reprocess_single_page(
+    job_id: str,
+    page_index: int,
+    record: JobRecord,
+    sensitivity_changed: bool,
+    settings: Settings,
+    pipeline: WorksheetPipeline,
+) -> PageResult:
+    """Re-run Stages 4 & 5 on a single 1-indexed page using cached Stage 2 & 3 intermediates."""
+    storage = JobStorage(settings)
+    norm_path = storage.resolve_output_file(job_id, f"page_{page_index}_norm.png")
+    prob_path = storage.resolve_output_file(job_id, f"page_{page_index}_prob.png")
+    if norm_path is None or prob_path is None:
+        return process_single_page(job_id, page_index, record, settings, pipeline)
+
+    norm_bgr = cv2.imread(str(norm_path), cv2.IMREAD_COLOR)
+    prob_mask = cv2.imread(str(prob_path), cv2.IMREAD_GRAYSCALE)
+    if norm_bgr is None or prob_mask is None:
+        return process_single_page(job_id, page_index, record, settings, pipeline)
+
+    printed_path = storage.resolve_output_file(job_id, f"page_{page_index}_printed.png")
+    printed_mask = (
+        cv2.imread(str(printed_path), cv2.IMREAD_GRAYSCALE) if printed_path is not None else None
+    )
+    labels_path = storage.resolve_output_file(job_id, f"page_{page_index}_region_labels.png")
+
+    keep_ids_for_page = set(record.keep_regions.get(page_index, []))
+
+    label_map: np.ndarray | None = None
+    if not sensitivity_changed and labels_path is not None:
+        loaded_labels = cv2.imread(str(labels_path), cv2.IMREAD_UNCHANGED)
+        if loaded_labels is not None and loaded_labels.shape == prob_mask.shape:
+            label_map = loaded_labels.astype(np.uint16)
+
+    if label_map is not None:
+        full_dilated_mask = (label_map > 0).astype(np.uint8) * 255
+        existing_page = next((r for r in record.results if r.page == page_index), None)
+        if existing_page and existing_page.regions:
+            regions = [
+                DetectedRegion(
+                    id=r.id,
+                    x=r.x,
+                    y=r.y,
+                    width=r.width,
+                    height=r.height,
+                    area=r.area,
+                    action="keep" if r.id in keep_ids_for_page else "erase",
+                )
+                for r in existing_page.regions
+            ]
+        else:
+            region_dicts, label_map = extract_mask_regions(full_dilated_mask, keep_ids=keep_ids_for_page)
+            regions = [DetectedRegion.model_validate(item) for item in region_dicts]
+    else:
+        full_dilated_mask = refine_mask(
+            prob_mask,
+            threshold=record.sensitivity,
+            dilation_iterations=settings.dilation_iterations,
+            image_bgr=norm_bgr,
+            printed_mask=printed_mask,
+        )
+        region_dicts, label_map = extract_mask_regions(full_dilated_mask, keep_ids=keep_ids_for_page)
+        regions = [DetectedRegion.model_validate(item) for item in region_dicts]
+        storage.save_output_bytes(
+            job_id, f"page_{page_index}_region_labels.png", _encode_u16_png(label_map)
+        )
+
+    effective_mask = apply_keep_regions(full_dilated_mask, label_map, keep_ids_for_page)
+
+    inpainted, _ = inpaint_worksheet(
+        norm_bgr,
+        effective_mask,
+        threshold=record.sensitivity,
+        dilation_iterations=settings.dilation_iterations,
+        backend=pipeline.inpaint_backend,
+        mask_is_binary=True,
+    )
+    cleaned = postprocess_worksheet(
+        inpainted,
+        mode=record.mode,
+        fit_a4=record.fit_a4,
+        margin_mm=record.margin_mm,
+    )
+
+    storage.save_output_bytes(job_id, f"page_{page_index}_mask.png", export_png_bytes(effective_mask))
+    storage.save_output_bytes(job_id, f"page_{page_index}_clean.png", export_png_bytes(cleaned))
+
+    h, w = norm_bgr.shape[:2]
+    return PageResult(
+        page=page_index,
+        original_url=f"{settings.api_prefix}/jobs/{job_id}/files/page_{page_index}_orig.png",
+        mask_url=f"{settings.api_prefix}/jobs/{job_id}/files/page_{page_index}_mask.png",
+        cleaned_url=f"{settings.api_prefix}/jobs/{job_id}/files/page_{page_index}_clean.png",
+        image_width=w,
+        image_height=h,
+        regions=regions,
+    )
+
+
 def process_job(
     job_id: str,
     settings: Settings | None = None,
     pipeline: WorksheetPipeline | None = None,
 ) -> JobRecord:
-    """Execute the full 5-stage CV/ML pipeline for every page in a queued job."""
+    """Execute the 5-stage pipeline for all pages of a job (with in-process page parallelism)."""
     cfg = settings or get_settings()
     storage = JobStorage(cfg)
     record = storage.get_job(job_id)
@@ -78,82 +255,63 @@ def process_job(
         storage.save_job(record)
 
         total_pages = max(1, len(record.input_files))
-        cleaned_pages_bgr = []
+        max_workers = min(cfg.page_concurrency, total_pages)
+        results_by_page: dict[int, PageResult] = {}
 
-        for idx, input_filename in enumerate(record.input_files, start=1):
-            input_path = storage.inputs_dir(job_id) / input_filename
-            image_bgr = load_image_with_exif(input_path)
+        if max_workers <= 1:
+            for idx in range(1, total_pages + 1):
+                base_pct = int(((idx - 1) / total_pages) * 90)
+                span_pct = max(1, int(90 / total_pages))
 
-            base_pct = int(((idx - 1) / total_pages) * 90)
-            span_pct = max(1, int(90 / total_pages))
+                def _on_progress(
+                    stage_name: str,
+                    stage_pct: int,
+                    _base: int = base_pct,
+                    _span: int = span_pct,
+                ) -> None:
+                    record.stage = stage_name
+                    record.progress = min(98, _base + int(_span * (stage_pct / 100.0)))
+                    storage.save_job(record)
 
-            def _on_progress(
-                stage_name: str,
-                stage_pct: int,
-                _base: int = base_pct,
-                _span: int = span_pct,
-            ) -> None:
-                record.stage = stage_name
-                record.progress = min(98, _base + int(_span * (stage_pct / 100.0)))
+                page_res = process_single_page(
+                    job_id, idx, record, cfg, active_pipeline, progress_callback=_on_progress
+                )
+                results_by_page[idx] = page_res
+                record.results = [results_by_page[p] for p in sorted(results_by_page)]
                 storage.save_job(record)
+        else:
+            # In-process multi-page parallelism sharing one ONNX session in memory
+            # Warm backends once on the main thread before fanning out
+            _ = active_pipeline.segment_backend
+            _ = active_pipeline.inpaint_backend
 
-            page_result = active_pipeline.process_page(
-                image_bgr=image_bgr,
-                mode=record.mode,
-                sensitivity=record.sensitivity,
-                auto_dewarp=record.auto_dewarp,
-                fit_a4=record.fit_a4,
-                margin_mm=record.margin_mm,
-                progress_callback=_on_progress,
-            )
+            state_lock = threading.Lock()
+            completed_pages = 0
 
-            orig_name = f"page_{idx}_orig.png"
-            mask_name = f"page_{idx}_mask.png"
-            clean_name = f"page_{idx}_clean.png"
-            norm_name = f"page_{idx}_norm.png"
-            prob_name = f"page_{idx}_prob.png"
-            printed_name = f"page_{idx}_printed.png"
-            labels_name = f"page_{idx}_region_labels.png"
+            def _run_page(page_idx: int) -> PageResult:
+                return process_single_page(job_id, page_idx, record, cfg, active_pipeline)
 
-            region_dicts, label_map = extract_mask_regions(page_result.dilated_mask)
-            regions = [DetectedRegion.model_validate(item) for item in region_dicts]
+            with ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="worksheet-page"
+            ) as pool:
+                futures = {pool.submit(_run_page, idx): idx for idx in range(1, total_pages + 1)}
+                for fut in as_completed(futures):
+                    page_res = fut.result()
+                    with state_lock:
+                        results_by_page[page_res.page] = page_res
+                        completed_pages += 1
+                        record.stage = (
+                            "inpainting" if completed_pages < total_pages else "postprocessing"
+                        )
+                        record.progress = min(96, 5 + int((completed_pages / total_pages) * 90))
+                        record.results = [results_by_page[p] for p in sorted(results_by_page)]
+                        storage.save_job(record)
 
-            storage.save_output_bytes(job_id, orig_name, export_png_bytes(page_result.dewarped_bgr))
-            storage.save_output_bytes(job_id, mask_name, export_png_bytes(page_result.dilated_mask))
-            storage.save_output_bytes(job_id, clean_name, export_png_bytes(page_result.cleaned_bgr))
-            storage.save_output_bytes(job_id, norm_name, export_png_bytes(page_result.normalized_bgr))
-            storage.save_output_bytes(job_id, prob_name, export_png_bytes(page_result.prob_mask))
-            storage.save_output_bytes(job_id, labels_name, _encode_u16_png(label_map))
-            if page_result.printed_mask is not None:
-                storage.save_output_bytes(
-                    job_id, printed_name, export_png_bytes(page_result.printed_mask)
-                )
-
-            cleaned_pages_bgr.append(page_result.cleaned_bgr)
-            h, w = page_result.dewarped_bgr.shape[:2]
-
-            record.results.append(
-                PageResult(
-                    page=idx,
-                    original_url=f"{cfg.api_prefix}/jobs/{job_id}/files/{orig_name}",
-                    mask_url=f"{cfg.api_prefix}/jobs/{job_id}/files/{mask_name}",
-                    cleaned_url=f"{cfg.api_prefix}/jobs/{job_id}/files/{clean_name}",
-                    image_width=w,
-                    image_height=h,
-                    regions=regions,
-                )
-            )
-            storage.save_job(record)
-
-        if record.output_format == "pdf" and cleaned_pages_bgr:
+        if record.output_format == "pdf":
             record.stage = "exporting_pdf"
             record.progress = 98
             storage.save_job(record)
-
-            pdf_name = "cleaned_worksheet.pdf"
-            pdf_bytes = export_pdf_bytes(cleaned_pages_bgr)
-            storage.save_output_bytes(job_id, pdf_name, pdf_bytes)
-            record.pdf_filename = pdf_name
+            record.pdf_filename = _build_job_pdf(job_id, total_pages, storage)
 
         record.status = "completed"
         record.stage = "completed"
@@ -176,13 +334,11 @@ def reprocess_job(
     mode: OutputMode | None = None,
     output_format: OutputFormat | None = None,
     keep_regions: dict[int, list[int]] | None = None,
+    page: int | None = None,
     settings: Settings | None = None,
     pipeline: WorksheetPipeline | None = None,
 ) -> JobRecord:
-    """Fast post-upload re-tuning: reuses cached Stage 2 & 3 outputs and re-runs Stages 4 & 5.
-
-    Supports adjusting sensitivity, output mode, AND per-section Keep/Erase selections.
-    """
+    """Fast post-upload re-tuning for a single page or all pages (parallel in inline mode)."""
     cfg = settings or get_settings()
     storage = JobStorage(cfg)
     record = storage.get_job(job_id)
@@ -198,30 +354,20 @@ def reprocess_job(
         record.mode = mode
     if output_format is not None:
         record.output_format = output_format
-    if keep_regions is not None:
-        record.keep_regions = {int(k): [int(v) for v in vals] for k, vals in keep_regions.items()}
-    elif sensitivity_changed:
-        # Region IDs are recomputed when sensitivity changes
-        record.keep_regions = {}
-    record.error = None
 
     total_pages = max(1, len(record.input_files))
-    cached_pairs = []
-    for idx in range(1, total_pages + 1):
-        norm_path = storage.resolve_output_file(job_id, f"page_{idx}_norm.png")
-        prob_path = storage.resolve_output_file(job_id, f"page_{idx}_prob.png")
-        if norm_path is None or prob_path is None:
-            cached_pairs = []
-            break
-        printed_path = storage.resolve_output_file(job_id, f"page_{idx}_printed.png")
-        labels_path = storage.resolve_output_file(job_id, f"page_{idx}_region_labels.png")
-        cached_pairs.append((idx, norm_path, prob_path, printed_path, labels_path))
+    target_pages = [page] if page is not None else list(range(1, total_pages + 1))
 
-    if not cached_pairs:
-        record.revision += 1
-        storage.save_job(record)
-        return process_job(job_id, settings=cfg, pipeline=pipeline)
+    if keep_regions is not None:
+        merged_keep = dict(record.keep_regions)
+        for k, vals in keep_regions.items():
+            merged_keep[int(k)] = [int(v) for v in vals]
+        record.keep_regions = merged_keep
+    elif sensitivity_changed:
+        for p in target_pages:
+            record.keep_regions.pop(p, None)
 
+    record.error = None
     active_pipeline = pipeline or get_shared_pipeline(cfg)
 
     try:
@@ -230,118 +376,50 @@ def reprocess_job(
         record.progress = 60
         storage.save_job(record)
 
-        cleaned_pages_bgr = []
-        updated_results: list[PageResult] = []
+        results_by_page: dict[int, PageResult] = {r.page: r for r in record.results}
+        max_workers = min(cfg.page_concurrency, len(target_pages))
 
-        for idx, norm_path, prob_path, printed_path, labels_path in cached_pairs:
-            norm_bgr = cv2.imread(str(norm_path), cv2.IMREAD_COLOR)
-            prob_mask = cv2.imread(str(prob_path), cv2.IMREAD_GRAYSCALE)
-            if norm_bgr is None or prob_mask is None:
-                raise RuntimeError(f"Failed loading cached intermediates for page {idx}")
+        if max_workers <= 1:
+            for done_idx, p in enumerate(target_pages, start=1):
+                res = reprocess_single_page(job_id, p, record, sensitivity_changed, cfg, active_pipeline)
+                results_by_page[p] = res
+                record.progress = min(96, 60 + int((done_idx / len(target_pages)) * 34))
+                record.results = [results_by_page[k] for k in sorted(results_by_page)]
+                storage.save_job(record)
+        else:
+            _ = active_pipeline.inpaint_backend
+            state_lock = threading.Lock()
+            done_count = 0
 
-            printed_mask = (
-                cv2.imread(str(printed_path), cv2.IMREAD_GRAYSCALE) if printed_path is not None else None
-            )
+            with ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="worksheet-reproc"
+            ) as pool:
+                futures = {
+                    pool.submit(
+                        reprocess_single_page,
+                        job_id,
+                        p,
+                        record,
+                        sensitivity_changed,
+                        cfg,
+                        active_pipeline,
+                    ): p
+                    for p in target_pages
+                }
+                for fut in as_completed(futures):
+                    res = fut.result()
+                    with state_lock:
+                        results_by_page[res.page] = res
+                        done_count += 1
+                        record.progress = min(96, 60 + int((done_count / len(target_pages)) * 34))
+                        record.results = [results_by_page[k] for k in sorted(results_by_page)]
+                        storage.save_job(record)
 
-            keep_ids_for_page = set(record.keep_regions.get(idx, []))
-
-            # Reuse existing region label map if sensitivity did not change; otherwise rebuild it
-            label_map: np.ndarray | None = None
-            if not sensitivity_changed and labels_path is not None:
-                loaded_labels = cv2.imread(str(labels_path), cv2.IMREAD_UNCHANGED)
-                if loaded_labels is not None and loaded_labels.shape == prob_mask.shape:
-                    label_map = loaded_labels.astype(np.uint16)
-
-            if label_map is not None:
-                full_dilated_mask = (label_map > 0).astype(np.uint8) * 255
-                # Refresh actions on existing regions cleanly
-                existing_page = next((r for r in record.results if r.page == idx), None)
-                if existing_page and existing_page.regions:
-                    regions = [
-                        DetectedRegion(
-                            id=r.id,
-                            x=r.x,
-                            y=r.y,
-                            width=r.width,
-                            height=r.height,
-                            area=r.area,
-                            action="keep" if r.id in keep_ids_for_page else "erase",
-                        )
-                        for r in existing_page.regions
-                    ]
-                else:
-                    region_dicts, label_map = extract_mask_regions(
-                        full_dilated_mask, keep_ids=keep_ids_for_page
-                    )
-                    regions = [DetectedRegion.model_validate(item) for item in region_dicts]
-            else:
-                full_dilated_mask = refine_mask(
-                    prob_mask,
-                    threshold=record.sensitivity,
-                    dilation_iterations=cfg.dilation_iterations,
-                    image_bgr=norm_bgr,
-                    printed_mask=printed_mask,
-                )
-                region_dicts, label_map = extract_mask_regions(
-                    full_dilated_mask, keep_ids=keep_ids_for_page
-                )
-                regions = [DetectedRegion.model_validate(item) for item in region_dicts]
-                storage.save_output_bytes(
-                    job_id, f"page_{idx}_region_labels.png", _encode_u16_png(label_map)
-                )
-
-            effective_mask = apply_keep_regions(full_dilated_mask, label_map, keep_ids_for_page)
-
-            record.stage = "inpainting"
-            record.progress = min(90, 60 + int(((idx - 1) / total_pages) * 30))
-            storage.save_job(record)
-
-            inpainted, _ = inpaint_worksheet(
-                norm_bgr,
-                effective_mask,
-                threshold=record.sensitivity,
-                dilation_iterations=cfg.dilation_iterations,
-                backend=active_pipeline.inpaint_backend,
-                mask_is_binary=True,
-            )
-
-            record.stage = "postprocessing"
-            record.progress = min(96, 60 + int((idx / total_pages) * 34))
-            storage.save_job(record)
-
-            cleaned = postprocess_worksheet(
-                inpainted,
-                mode=record.mode,
-                fit_a4=record.fit_a4,
-                margin_mm=record.margin_mm,
-            )
-
-            storage.save_output_bytes(job_id, f"page_{idx}_mask.png", export_png_bytes(effective_mask))
-            storage.save_output_bytes(job_id, f"page_{idx}_clean.png", export_png_bytes(cleaned))
-            cleaned_pages_bgr.append(cleaned)
-
-            h, w = norm_bgr.shape[:2]
-            updated_results.append(
-                PageResult(
-                    page=idx,
-                    original_url=f"{cfg.api_prefix}/jobs/{job_id}/files/page_{idx}_orig.png",
-                    mask_url=f"{cfg.api_prefix}/jobs/{job_id}/files/page_{idx}_mask.png",
-                    cleaned_url=f"{cfg.api_prefix}/jobs/{job_id}/files/page_{idx}_clean.png",
-                    image_width=w,
-                    image_height=h,
-                    regions=regions,
-                )
-            )
-
-        record.results = updated_results
-
-        if record.output_format == "pdf" and cleaned_pages_bgr:
+        if record.output_format == "pdf":
             record.stage = "exporting_pdf"
             record.progress = 98
             storage.save_job(record)
-            pdf_name = "cleaned_worksheet.pdf"
-            storage.save_output_bytes(job_id, pdf_name, export_pdf_bytes(cleaned_pages_bgr))
-            record.pdf_filename = pdf_name
+            record.pdf_filename = _build_job_pdf(job_id, total_pages, storage)
 
         record.revision += 1
         record.status = "completed"
@@ -359,6 +437,119 @@ def reprocess_job(
         return record
 
 
+# --- Redis Horizontal Page Fan-Out / Fan-In Helpers ---
+
+
+def _fanin_keys(job_id: str) -> tuple[str, str, str]:
+    return (
+        f"worksheet:job:{job_id}:pages",
+        f"worksheet:job:{job_id}:done_count",
+        f"worksheet:job:{job_id}:expected_count",
+    )
+
+
+def _enqueue_redis_page_tasks(
+    job_id: str,
+    record: JobRecord,
+    target_pages: list[int],
+    kind: str,
+    settings: Settings,
+    sensitivity_changed: bool = False,
+) -> None:
+    """Fan out one Redis queue message per target page and initialize atomic fan-in counters."""
+    client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+    pages_key, done_key, expected_key = _fanin_keys(job_id)
+
+    pipe = client.pipeline()
+    pipe.delete(pages_key, done_key, expected_key)
+    # Pre-seed untouched pages so fan-in preserves them during single-page reprocess
+    target_set = set(target_pages)
+    for existing in record.results:
+        if existing.page not in target_set:
+            pipe.hset(pages_key, str(existing.page), existing.model_dump_json())
+    pipe.set(done_key, 0)
+    pipe.set(expected_key, len(target_pages))
+
+    for p in target_pages:
+        msg = json.dumps(
+            {
+                "kind": kind,
+                "job_id": job_id,
+                "page": p,
+                "sensitivity_changed": sensitivity_changed,
+            }
+        )
+        pipe.rpush(settings.redis_queue_key, msg)
+    pipe.execute()
+
+
+def _handle_redis_page_task(
+    payload: dict,
+    client: redis.Redis,
+    settings: Settings,
+    pipeline: WorksheetPipeline,
+) -> None:
+    """Process one fanned-out page task and atomically finalize the job on the last page."""
+    job_id = str(payload["job_id"])
+    page_index = int(payload["page"])
+    kind = str(payload.get("kind", "page_process"))
+    sensitivity_changed = bool(payload.get("sensitivity_changed", False))
+
+    storage = JobStorage(settings)
+    record = storage.get_job(job_id)
+    if record is None:
+        logger.warning("Skipping page task for missing job %s", job_id)
+        return
+
+    pages_key, done_key, expected_key = _fanin_keys(job_id)
+
+    try:
+        if kind == "page_reprocess":
+            page_res = reprocess_single_page(
+                job_id, page_index, record, sensitivity_changed, settings, pipeline
+            )
+        else:
+            page_res = process_single_page(job_id, page_index, record, settings, pipeline)
+
+        client.hset(pages_key, str(page_index), page_res.model_dump_json())
+        done_count = int(client.incr(done_key))
+        expected_raw = client.get(expected_key)
+        expected_count = int(expected_raw) if expected_raw is not None else len(record.input_files)
+
+        if done_count >= expected_count:
+            # Atomic fan-in: last finishing worker assembles final results + PDF
+            latest = storage.get_job(job_id) or record
+            raw_map = client.hgetall(pages_key)
+            assembled = [
+                PageResult.model_validate_json(raw_map[k]) for k in sorted(raw_map.keys(), key=int)
+            ]
+            latest.results = assembled
+            if latest.output_format == "pdf":
+                latest.pdf_filename = _build_job_pdf(job_id, len(latest.input_files), storage)
+            if kind == "page_reprocess":
+                latest.revision += 1
+            latest.status = "completed"
+            latest.stage = "completed"
+            latest.progress = 100
+            latest.error = None
+            storage.save_job(latest)
+            client.delete(pages_key, done_key, expected_key)
+        else:
+            latest = storage.get_job(job_id)
+            if latest is not None and latest.status not in ("completed", "failed"):
+                latest.status = "processing"
+                latest.stage = "inpainting"
+                latest.progress = min(96, 10 + int((done_count / max(1, expected_count)) * 85))
+                storage.save_job(latest)
+    except Exception as exc:
+        logger.exception("Failed %s for job %s page %s", kind, job_id, page_index)
+        latest = storage.get_job(job_id) or record
+        latest.status = "failed"
+        latest.stage = "failed"
+        latest.error = f"Page {page_index} failed: {exc}"
+        storage.save_job(latest)
+
+
 @celery_app.task(name="worksheet.process_job")
 def process_worksheet_job_celery(job_id: str) -> dict:
     """Celery task wrapper for distributed worker deployments."""
@@ -367,11 +558,15 @@ def process_worksheet_job_celery(job_id: str) -> dict:
 
 
 def enqueue_job(job_id: str, settings: Settings | None = None) -> Future | None:
-    """Push a job onto Redis (when queue_mode=='redis') or run in the inline background pool."""
+    """Fan out per-page tasks onto Redis (when queue_mode=='redis') or run in inline pool."""
     cfg = settings or get_settings()
     if cfg.queue_mode == "redis":
-        client = redis.Redis.from_url(cfg.redis_url, decode_responses=True)
-        client.rpush(cfg.redis_queue_key, job_id)
+        storage = JobStorage(cfg)
+        record = storage.get_job(job_id)
+        if record is None:
+            raise FileNotFoundError(f"Job not found: {job_id}")
+        target_pages = list(range(1, len(record.input_files) + 1))
+        _enqueue_redis_page_tasks(job_id, record, target_pages, kind="page_process", settings=cfg)
         return None
     return _INLINE_EXECUTOR.submit(process_job, job_id, cfg)
 
@@ -382,12 +577,30 @@ def enqueue_reprocess_job(
     mode: OutputMode | None = None,
     output_format: OutputFormat | None = None,
     keep_regions: dict[int, list[int]] | None = None,
+    page: int | None = None,
+    sensitivity_changed: bool = False,
     settings: Settings | None = None,
-) -> Future:
-    """Run fast Stage 4+5 reprocessing asynchronously on the background executor."""
+) -> Future | None:
+    """Fan out per-page reprocess tasks onto Redis or run asynchronously in inline pool."""
     cfg = settings or get_settings()
+    if cfg.queue_mode == "redis":
+        storage = JobStorage(cfg)
+        record = storage.get_job(job_id)
+        if record is None:
+            raise FileNotFoundError(f"Job not found: {job_id}")
+        total_pages = max(1, len(record.input_files))
+        target_pages = [page] if page is not None else list(range(1, total_pages + 1))
+        _enqueue_redis_page_tasks(
+            job_id,
+            record,
+            target_pages,
+            kind="page_reprocess",
+            settings=cfg,
+            sensitivity_changed=sensitivity_changed,
+        )
+        return None
     return _INLINE_EXECUTOR.submit(
-        reprocess_job, job_id, sensitivity, mode, output_format, keep_regions, cfg
+        reprocess_job, job_id, sensitivity, mode, output_format, keep_regions, page, cfg
     )
 
 
@@ -396,7 +609,7 @@ def run_redis_worker_loop(
     poll_timeout: int = 2,
     max_jobs: int | None = None,
 ) -> int:
-    """Consume job IDs from Redis queue using BLPOP and process them sequentially."""
+    """Consume per-page (or legacy whole-job) tasks from Redis queue via BLPOP."""
     cfg = settings or get_settings()
     client = redis.Redis.from_url(cfg.redis_url, decode_responses=True)
     pipeline = get_shared_pipeline(cfg)
@@ -420,9 +633,20 @@ def run_redis_worker_loop(
             if max_jobs is not None:
                 break
             continue
-        _, job_id = item
-        logger.info("Processing job %s from Redis queue", job_id)
-        process_job(job_id, settings=cfg, pipeline=pipeline)
+        _, raw_msg = item
+        if raw_msg.startswith("{"):
+            payload = json.loads(raw_msg)
+            logger.info(
+                "Processing %s job=%s page=%s",
+                payload.get("kind"),
+                payload.get("job_id"),
+                payload.get("page"),
+            )
+            _handle_redis_page_task(payload, client, cfg, pipeline)
+        else:
+            logger.info("Processing job %s from Redis queue", raw_msg)
+            process_job(raw_msg, settings=cfg, pipeline=pipeline)
+
         processed += 1
         if max_jobs is not None and processed >= max_jobs:
             break

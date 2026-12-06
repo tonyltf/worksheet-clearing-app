@@ -221,6 +221,17 @@ def reprocess_existing_job(
             detail="Job is currently processing; wait for completion before reprocessing.",
         )
 
+    if payload.page is not None and payload.page > len(record.input_files):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Page {payload.page} not found (job has {len(record.input_files)} pages).",
+        )
+
+    prev_sensitivity = record.sensitivity
+    sensitivity_changed = (
+        payload.sensitivity is not None and abs(payload.sensitivity - prev_sensitivity) > 1e-4
+    )
+
     record.status = "processing"
     record.stage = "inpainting"
     record.progress = 58
@@ -231,9 +242,16 @@ def reprocess_existing_job(
     if payload.output_format is not None:
         record.output_format = payload.output_format
     if payload.keep_regions is not None:
-        record.keep_regions = {
-            int(k): [int(v) for v in vals] for k, vals in payload.keep_regions.items()
-        }
+        merged_keep = dict(record.keep_regions)
+        for k, vals in payload.keep_regions.items():
+            merged_keep[int(k)] = [int(v) for v in vals]
+        record.keep_regions = merged_keep
+    elif sensitivity_changed:
+        target_pages = (
+            [payload.page] if payload.page is not None else list(range(1, len(record.input_files) + 1))
+        )
+        for p in target_pages:
+            record.keep_regions.pop(p, None)
     record.error = None
     storage.save_job(record)
 
@@ -243,6 +261,8 @@ def reprocess_existing_job(
         mode=payload.mode,
         output_format=payload.output_format,
         keep_regions=payload.keep_regions,
+        page=payload.page,
+        sensitivity_changed=sensitivity_changed,
         settings=settings,
     )
     return record.to_status_response(api_prefix=settings.api_prefix)
