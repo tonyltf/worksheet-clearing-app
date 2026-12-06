@@ -1,5 +1,7 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import type { DetectedRegion } from '../api/client';
+
+type RegionFilter = 'all' | 'erase' | 'keep';
 
 interface RegionSelectorProps {
   originalUrl: string;
@@ -30,9 +32,34 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
   onKeepAll,
   onApply,
 }) => {
+  const [hoveredId, setHoveredId] = useState<number | null>(null);
+  const [filter, setFilter] = useState<RegionFilter>('all');
+
   const totalCount = regions.length;
   const keepCount = regions.filter((r) => keepIds.has(r.id)).length;
   const eraseCount = totalCount - keepCount;
+
+  // Render largest bounding boxes first (lowest z-index) so smaller overlapping regions sit on top
+  const overlayRegions = useMemo(
+    () =>
+      [...regions].sort((a, b) => {
+        const areaA = a.width * a.height;
+        const areaB = b.width * b.height;
+        return areaB - areaA || a.id - b.id;
+      }),
+    [regions],
+  );
+
+  const filteredListRegions = useMemo(
+    () =>
+      regions.filter((r) => {
+        const isKeep = keepIds.has(r.id);
+        if (filter === 'keep') return isKeep;
+        if (filter === 'erase') return !isKeep;
+        return true;
+      }),
+    [regions, keepIds, filter],
+  );
 
   return (
     <div className="region-selector-shell" id="region-selector-container">
@@ -47,7 +74,7 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
             Keep: {keepCount}
           </span>
           <span className="tool-hint">
-            Click any highlighted section to toggle between Erase and Keep
+            Click a box, its #ID headline, or any row in the side list to toggle Erase / Keep
           </span>
         </div>
 
@@ -88,46 +115,136 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
           above and clicking Re-apply Changes.
         </div>
       ) : (
-        <div className="region-stage-frame" id="region-overlay-frame">
-          <img
-            className="compare-img"
-            src={originalUrl}
-            alt={`Detected sections on worksheet page ${pageNumber}`}
-          />
+        <div className="region-workspace-grid">
+          <div className="region-stage-frame" id="region-overlay-frame">
+            <img
+              className="compare-img"
+              src={originalUrl}
+              alt={`Detected sections on worksheet page ${pageNumber}`}
+            />
 
-          {imageWidth > 0 && imageHeight > 0 && (
-            <div className="region-overlay-layer" aria-label="Detected handwriting sections">
-              {regions.map((region) => {
-                const isKeep = keepIds.has(region.id);
-                const leftPct = (region.x / imageWidth) * 100;
-                const topPct = (region.y / imageHeight) * 100;
-                const widthPct = Math.max(1.2, (region.width / imageWidth) * 100);
-                const heightPct = Math.max(1.2, (region.height / imageHeight) * 100);
+            {imageWidth > 0 && imageHeight > 0 && (
+              <div className="region-overlay-layer" aria-label="Detected handwriting sections">
+                {overlayRegions.map((region, orderIdx) => {
+                  const isKeep = keepIds.has(region.id);
+                  const isHovered = hoveredId === region.id;
+                  const leftPct = (region.x / imageWidth) * 100;
+                  const topPct = (region.y / imageHeight) * 100;
+                  const widthPct = Math.max(1.2, (region.width / imageWidth) * 100);
+                  const heightPct = Math.max(1.2, (region.height / imageHeight) * 100);
 
-                return (
-                  <button
-                    key={region.id}
-                    id={`region-box-${region.id}`}
-                    type="button"
-                    className={`region-box ${isKeep ? 'keep' : 'erase'}`}
-                    style={{
-                      left: `${leftPct}%`,
-                      top: `${topPct}%`,
-                      width: `${widthPct}%`,
-                      height: `${heightPct}%`,
-                    }}
-                    title={`Section #${region.id}: ${isKeep ? 'KEEP (click to erase)' : 'ERASE (click to keep)'}`}
-                    aria-pressed={isKeep}
-                    onClick={() => onToggleRegion(region.id)}
-                  >
-                    <span className="region-badge">
-                      #{region.id} {isKeep ? 'KEEP' : 'ERASE'}
-                    </span>
-                  </button>
-                );
-              })}
+                  return (
+                    <div
+                      key={region.id}
+                      id={`region-box-${region.id}`}
+                      role="button"
+                      tabIndex={0}
+                      className={`region-box ${isKeep ? 'keep' : 'erase'} ${isHovered ? 'highlighted' : ''}`}
+                      style={{
+                        left: `${leftPct}%`,
+                        top: `${topPct}%`,
+                        width: `${widthPct}%`,
+                        height: `${heightPct}%`,
+                        zIndex: isHovered ? 200 : orderIdx + 2,
+                      }}
+                      title={`Section #${region.id}: ${isKeep ? 'KEEP (click to erase)' : 'ERASE (click to keep)'}`}
+                      aria-pressed={isKeep}
+                      onMouseEnter={() => setHoveredId(region.id)}
+                      onMouseLeave={() => setHoveredId((prev) => (prev === region.id ? null : prev))}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleRegion(region.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onToggleRegion(region.id);
+                        }
+                      }}
+                    >
+                      <button
+                        type="button"
+                        id={`region-badge-${region.id}`}
+                        className="region-badge"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleRegion(region.id);
+                        }}
+                      >
+                        #{region.id} {isKeep ? 'KEEP' : 'ERASE'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <aside className="region-sidebar" id="region-sidebar-list" aria-label="Detected sections list">
+            <div className="region-sidebar-header">
+              <span className="region-sidebar-title">Sections ({totalCount})</span>
+              <div className="segmented segmented-xs" role="group" aria-label="Filter sections">
+                <button
+                  id="region-filter-all"
+                  type="button"
+                  className={filter === 'all' ? 'active' : ''}
+                  onClick={() => setFilter('all')}
+                >
+                  All
+                </button>
+                <button
+                  id="region-filter-erase"
+                  type="button"
+                  className={filter === 'erase' ? 'active' : ''}
+                  onClick={() => setFilter('erase')}
+                >
+                  Erase
+                </button>
+                <button
+                  id="region-filter-keep"
+                  type="button"
+                  className={filter === 'keep' ? 'active' : ''}
+                  onClick={() => setFilter('keep')}
+                >
+                  Keep
+                </button>
+              </div>
             </div>
-          )}
+
+            <div className="region-list-scroll">
+              {filteredListRegions.length === 0 ? (
+                <div className="region-list-empty">No sections match this filter.</div>
+              ) : (
+                filteredListRegions.map((region) => {
+                  const isKeep = keepIds.has(region.id);
+                  const isHovered = hoveredId === region.id;
+                  return (
+                    <button
+                      key={region.id}
+                      id={`region-list-item-${region.id}`}
+                      type="button"
+                      className={`region-list-item ${isKeep ? 'keep' : 'erase'} ${isHovered ? 'highlighted' : ''}`}
+                      onMouseEnter={() => setHoveredId(region.id)}
+                      onMouseLeave={() => setHoveredId((prev) => (prev === region.id ? null : prev))}
+                      onFocus={() => setHoveredId(region.id)}
+                      onBlur={() => setHoveredId((prev) => (prev === region.id ? null : prev))}
+                      onClick={() => onToggleRegion(region.id)}
+                    >
+                      <span className="region-list-left">
+                        <span className="region-list-id">#{region.id}</span>
+                        <span className="region-list-dims">
+                          {region.width}×{region.height}px
+                        </span>
+                      </span>
+                      <span className={`region-status-pill ${isKeep ? 'keep' : 'erase'}`}>
+                        {isKeep ? 'KEEP' : 'ERASE'}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </aside>
         </div>
       )}
     </div>
