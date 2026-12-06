@@ -5,6 +5,7 @@ import {
   fetchHealth,
   fetchJobStatus,
   reprocessClearingJob,
+  savePageTouchup,
   type HealthResponse,
   type JobStatusResponse,
   type OutputFormat,
@@ -212,13 +213,39 @@ export function App() {
     }));
   };
 
+  const persistActiveTouchup = async (): Promise<JobStatusResponse | null> => {
+    if (!job || !activePage || !touchupRef.current || touchupStrokes === 0) {
+      return job;
+    }
+    const canvasBlob = await touchupRef.current.exportBlob();
+    if (!canvasBlob) return job;
+    const updated = await savePageTouchup(job.job_id, activePage.page, canvasBlob);
+    setJob(updated);
+    setTouchupStrokes(0);
+    return updated;
+  };
+
+  const handleSelectPage = async (idx: number) => {
+    if (idx === activePageIndex) return;
+    try {
+      await persistActiveTouchup();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed saving edits before switching pages.');
+      return;
+    }
+    setActivePageIndex(idx);
+  };
+
   const handleExportA4 = async (format: OutputFormat) => {
     if (!job || !activePage) return;
     setExporting(true);
     setError(null);
 
     try {
-      if (touchupRef.current && touchupStrokes > 0) {
+      // For multi-page PDF export, persist current page edits first so ALL pages are included
+      if (format === 'pdf' && job.results.length > 1) {
+        await persistActiveTouchup();
+      } else if (touchupRef.current && touchupStrokes > 0) {
         const canvasBlob = await touchupRef.current.exportBlob();
         if (canvasBlob) {
           const a4Blob = await exportCanvasToA4(canvasBlob, format, 15);
@@ -446,10 +473,7 @@ export function App() {
                         id={`page-select-${res.page}`}
                         type="button"
                         className={`page-pill ${idx === activePageIndex ? 'active' : ''}`}
-                        onClick={() => {
-                          setActivePageIndex(idx);
-                          setTouchupStrokes(0);
-                        }}
+                        onClick={() => handleSelectPage(idx)}
                       >
                         P{res.page}
                       </button>
@@ -595,7 +619,11 @@ export function App() {
                   disabled={exporting}
                   onClick={() => handleExportA4('pdf')}
                 >
-                  {exporting ? 'Packing PDF…' : 'Download A4 PDF'}
+                  {exporting
+                    ? 'Packing PDF…'
+                    : job.results.length > 1
+                      ? `Download All ${job.results.length} Pages (A4 PDF)`
+                      : 'Download A4 PDF'}
                 </button>
               </div>
             </div>

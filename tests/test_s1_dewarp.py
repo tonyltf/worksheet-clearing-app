@@ -74,3 +74,22 @@ def test_load_image_with_exif_autocorrects_orientation() -> None:
     assert loaded.ndim == 3 and loaded.shape[2] == 3
     # After 90 deg CW transpose, dimensions swap from (80, 120) -> (120, 80)
     assert loaded.shape == (120, 80, 3)
+
+
+def test_render_pdf_pages_rasterizes_multipage_pdf_at_300dpi(
+    synthetic_worksheet_bundle: dict[str, object],
+) -> None:
+    from app.pipeline.s1_dewarp import render_pdf_pages
+    from app.pipeline.s5_postprocess import export_pdf_bytes
+
+    clean = synthetic_worksheet_bundle["clean"]
+    assert isinstance(clean, np.ndarray)
+
+    pdf_bytes = export_pdf_bytes([clean, clean])
+    pages = render_pdf_pages(pdf_bytes, dpi=300.0)
+    assert len(pages) == 2
+    for page in pages:
+        assert page.dtype == np.uint8
+        assert page.ndim == 3 and page.shape[2] == 3
+        # 300 DPI A4 rasterization must not downscale below 300 DPI (~2480x3508)
+        assert page.shape[1] >= 2400 and page.shape[0] >= 3400

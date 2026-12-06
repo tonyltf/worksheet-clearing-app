@@ -147,3 +147,22 @@ export async function exportCanvasToA4(
   }
   return res.blob();
 }
+
+export async function savePageTouchup(
+  jobId: string,
+  page: number,
+  canvasBlob: Blob,
+): Promise<JobStatusResponse> {
+  const form = new FormData();
+  form.append('file', canvasBlob, `page_${page}_touchup.png`);
+
+  const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/pages/${page}/touchup`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Saving touch-up failed (${res.status}): ${detail}`);
+  }
+  return res.json();
+}

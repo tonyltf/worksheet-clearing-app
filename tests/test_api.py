@@ -151,3 +151,51 @@ def test_two_page_batch_upload_and_pdf_png_artifacts(
         assert keep_done["revision"] == 3
         updated_first = next(r for r in keep_done["results"][0]["regions"] if r["id"] == first_region_id)
         assert updated_first["action"] == "keep"
+
+
+def test_multipage_pdf_upload_and_touchup_export(
+    tmp_path: Path,
+    synthetic_worksheet_bundle: dict[str, object],
+) -> None:
+    from app.pipeline.s5_postprocess import export_pdf_bytes
+
+    annotated = synthetic_worksheet_bundle["annotated"]
+    assert isinstance(annotated, np.ndarray)
+
+    two_page_pdf = export_pdf_bytes([annotated, annotated])
+    settings = Settings(
+        storage_dir=tmp_path / "storage",
+        models_dir=tmp_path / "models",
+        queue_mode="inline",
+        inpaint_backend="opencv",
+        pdf_render_dpi=150.0,
+    )
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/jobs",
+            files=[("files[]", ("homework_pack.pdf", two_page_pdf, "application/pdf"))],
+            data={"mode": "color_clean", "output_format": "pdf", "auto_dewarp": "false"},
+        )
+        assert resp.status_code == 202
+        created = resp.json()
+        assert created["page_count"] == 2
+        job_id = created["job_id"]
+
+        done = _wait_for_completion(client, job_id, timeout_s=45.0)
+        assert done["status"] == "completed", f"PDF job failed: {done}"
+        assert len(done["results"]) == 2
+        assert done["pdf_url"] is not None
+
+        touchup_resp = client.post(
+            f"/api/v1/jobs/{job_id}/pages/1/touchup",
+            files={"file": ("p1.png", export_png_bytes(annotated), "image/png")},
+        )
+        assert touchup_resp.status_code == 200
+        assert touchup_resp.json()["revision"] == 2
+
+        pdf_out = client.get(f"/api/v1/jobs/{job_id}/result?format=pdf&fit_a4=true")
+        assert pdf_out.status_code == 200
+        assert pdf_out.headers["content-type"] == "application/pdf"
+        assert pdf_out.content[:5] == b"%PDF-"

@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, Response
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.config import Settings, get_settings
-from app.pipeline.s1_dewarp import load_image_with_exif
+from app.pipeline.s1_dewarp import load_image_with_exif, render_pdf_pages
 from app.pipeline.s5_postprocess import export_pdf_bytes, export_png_bytes, fit_to_a4_canvas
 from app.schemas import (
     JobCreateResponse,
@@ -27,7 +27,7 @@ from app.worker.tasks import enqueue_job, enqueue_reprocess_job
 
 router = APIRouter(tags=["jobs"])
 
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".pdf"}
 
 
 def _parse_bool(raw: object, default: bool) -> bool:
@@ -47,9 +47,10 @@ async def create_job(
     request: Request,
     settings: Settings = Depends(get_settings),
 ) -> JobCreateResponse:
-    """Accept one or more worksheet images (multipart/form-data) and queue clearing job.
+    """Accept one or more worksheet images or multi-page PDFs and queue a clearing job.
 
     Supports both ``files[]`` (per SPEC.md) and ``files`` multipart field names.
+    Multi-page PDFs are rasterized at full 300 DPI (no downscaling) into individual pages.
     """
     form = await request.form()
 
@@ -62,7 +63,7 @@ async def create_job(
     if not uploads:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="At least one image file must be provided in 'files[]' or 'files'.",
+            detail="At least one image or PDF file must be provided in 'files[]' or 'files'.",
         )
 
     mode_raw = str(form.get("mode", "color_clean"))
@@ -105,14 +106,15 @@ async def create_job(
     job_id = str(uuid.uuid4())
     storage = JobStorage(settings)
     saved_inputs: list[str] = []
+    page_counter = 0
 
-    for idx, upload in enumerate(uploads, start=1):
-        filename = upload.filename or f"page_{idx}.png"
+    for upload in uploads:
+        filename = upload.filename or f"page_{page_counter + 1}.png"
         ext = Path(filename).suffix.lower()
         if ext and ext not in ALLOWED_EXTENSIONS:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported file format '{ext}'. Supported: jpg, png, webp, heic.",
+                detail=f"Unsupported file format '{ext}'. Supported: jpg, png, webp, heic, pdf.",
             )
 
         data = await upload.read()
@@ -121,14 +123,42 @@ async def create_job(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Uploaded file '{filename}' is empty.",
             )
-        if len(data) > settings.max_upload_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"File '{filename}' exceeds the 20 MB upload limit.",
-            )
 
-        saved_name = storage.save_input_file(job_id, idx, filename, data)
-        saved_inputs.append(saved_name)
+        is_pdf = ext == ".pdf" or data[:5] == b"%PDF-"
+        if is_pdf:
+            if len(data) > settings.max_pdf_upload_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"PDF '{filename}' exceeds the 50 MB upload limit.",
+                )
+            try:
+                remaining_budget = max(1, settings.max_pdf_pages - page_counter)
+                pdf_pages = render_pdf_pages(
+                    data,
+                    dpi=settings.pdf_render_dpi,
+                    max_pages=remaining_budget,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
+
+            for page_bgr in pdf_pages:
+                page_counter += 1
+                saved_name = storage.save_input_file(
+                    job_id, page_counter, f"page_{page_counter}.png", export_png_bytes(page_bgr)
+                )
+                saved_inputs.append(saved_name)
+        else:
+            if len(data) > settings.max_upload_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"File '{filename}' exceeds the 20 MB upload limit.",
+                )
+            page_counter += 1
+            saved_name = storage.save_input_file(job_id, page_counter, filename, data)
+            saved_inputs.append(saved_name)
 
     record = JobRecord(
         job_id=job_id,
@@ -341,3 +371,42 @@ async def export_touchup_a4(
         media_type="image/png",
         headers={"Content-Disposition": 'attachment; filename="worksheet_a4.png"'},
     )
+
+
+@router.post("/jobs/{job_id}/pages/{page}/touchup", response_model=JobStatusResponse)
+async def save_page_touchup(
+    job_id: str,
+    page: int,
+    file: UploadFile = File(...),
+    settings: Settings = Depends(get_settings),
+) -> JobStatusResponse:
+    """Persist manual canvas touch-ups for a single page so multi-page PDF export includes them."""
+    storage = JobStorage(settings)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if page < 1 or page > len(record.results):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Page {page} not found")
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty touch-up image")
+
+    img_bgr = load_image_with_exif(data)
+    storage.save_output_bytes(job_id, f"page_{page}_clean.png", export_png_bytes(img_bgr))
+
+    # Refresh cached multi-page PDF if one exists
+    if record.pdf_filename:
+        pages_bgr = []
+        for idx in range(1, len(record.results) + 1):
+            p = storage.resolve_output_file(job_id, f"page_{idx}_clean.png")
+            if p is not None:
+                loaded = cv2.imread(str(p), cv2.IMREAD_COLOR)
+                if loaded is not None:
+                    pages_bgr.append(loaded)
+        if pages_bgr:
+            storage.save_output_bytes(job_id, record.pdf_filename, export_pdf_bytes(pages_bgr))
+
+    record.revision += 1
+    storage.save_job(record)
+    return record.to_status_response(api_prefix=settings.api_prefix)

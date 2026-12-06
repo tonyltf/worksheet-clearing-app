@@ -33,6 +33,43 @@ def load_image_with_exif(source: bytes | str | Path) -> np.ndarray:
     return np.ascontiguousarray(bgr, dtype=np.uint8)
 
 
+def render_pdf_pages(
+    source: bytes | str | Path,
+    dpi: float = 300.0,
+    max_pages: int = 30,
+) -> list[np.ndarray]:
+    """Rasterize every page of a PDF at full 300 DPI (no destructive downscaling) as BGR uint8."""
+    import pypdfium2 as pdfium
+
+    doc = pdfium.PdfDocument(source)
+    try:
+        total = len(doc)
+        if total == 0:
+            raise ValueError("Uploaded PDF contains zero pages.")
+        if total > max_pages:
+            raise ValueError(
+                f"PDF has {total} pages, exceeding the maximum allowed limit of {max_pages} pages."
+            )
+
+        scale = float(dpi) / 72.0
+        pages_bgr: list[np.ndarray] = []
+        for idx in range(total):
+            page = doc[idx]
+            try:
+                bitmap = page.render(scale=scale)
+                pil_img = bitmap.to_pil()
+                if pil_img.mode != "RGB":
+                    pil_img = pil_img.convert("RGB")
+                rgb = np.asarray(pil_img, dtype=np.uint8)
+                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                pages_bgr.append(np.ascontiguousarray(bgr, dtype=np.uint8))
+            finally:
+                page.close()
+        return pages_bgr
+    finally:
+        doc.close()
+
+
 def order_quad_points(pts: np.ndarray) -> np.ndarray:
     """Order 4 corner coordinates as [top-left, top-right, bottom-right, bottom-left]."""
     pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)

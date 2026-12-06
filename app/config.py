@@ -39,7 +39,10 @@ class Settings(BaseSettings):
     inpaint_backend: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto"
 
     # Upload & export limits
-    max_upload_bytes: int = 20 * 1024 * 1024  # 20 MB per file
+    max_upload_bytes: int = 20 * 1024 * 1024  # 20 MB per image file
+    max_pdf_upload_bytes: int = 50 * 1024 * 1024  # 50 MB per multi-page PDF
+    max_pdf_pages: int = Field(default=30, ge=1, le=100)
+    pdf_render_dpi: float = Field(default=300.0, ge=150.0, le=600.0)
     default_margin_mm: float = 15.0
 
     # Queue & state backend
