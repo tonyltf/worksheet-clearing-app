@@ -1,5 +1,8 @@
 # ClearSheet — AI Worksheet & Homework Clearing Service
 
+> [!NOTE]
+> **AI Authorship Disclosure:** This project — including its architecture, 5-stage CV/ML pipeline, FastAPI backend, React/TypeScript Web Studio, automated test suite, and documentation — was fully developed by **Gemini** via **Antigravity**.
+
 Self-hosted web service and REST API for restoring photographed or scanned school worksheets to print-ready 300 DPI A4 pages. Upload single/multiple images (`JPG`, `PNG`, `WebP`, `HEIC`) or **multi-page PDFs**, and ClearSheet automatically flattens perspective, removes uneven shadows, segments handwriting & red grading marks via tiled **4-class IS-Net ONNX**, protects printed underlines/boxes, reconstructs crossings via **LaMa ONNX inpainting**, and exports lossless PNGs or multi-page A4 PDFs.
 
 ## Key Features
