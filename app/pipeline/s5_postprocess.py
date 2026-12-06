@@ -80,8 +80,11 @@ def fit_to_a4_canvas(
     new_w = max(1, int(round(src_w * scale)))
     new_h = max(1, int(round(src_h * scale)))
 
-    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-    resized = cv2.resize(image_bgr, (new_w, new_h), interpolation=interp)
+    if new_w == src_w and new_h == src_h:
+        resized = image_bgr
+    else:
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+        resized = cv2.resize(image_bgr, (new_w, new_h), interpolation=interp)
 
     canvas = np.full((height_px, width_px, 3), 255, dtype=np.uint8)
     offset_x = (width_px - new_w) // 2

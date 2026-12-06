@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   createClearingJob,
+  deleteJobRecord,
   exportCanvasToA4,
   fetchHealth,
+  fetchJobHistory,
   fetchJobStatus,
   reprocessClearingJob,
   savePageTouchup,
   type HealthResponse,
   type JobStatusResponse,
+  type JobSummary,
   type OutputFormat,
   type OutputMode,
 } from './api/client';
@@ -19,6 +22,8 @@ import { UploadDropzone } from './components/UploadDropzone';
 
 type ViewerTab = 'compare' | 'regions' | 'touchup';
 
+const MARGIN_OPTIONS = [0, 5, 10, 15] as const;
+
 function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -28,6 +33,32 @@ function triggerDownload(blob: Blob, filename: string): void {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function syncUrlJobId(jobId: string | null): void {
+  try {
+    const url = new URL(window.location.href);
+    if (jobId) {
+      url.searchParams.set('job', jobId);
+    } else {
+      url.searchParams.delete('job');
+    }
+    window.history.replaceState({}, '', url.toString());
+  } catch {
+    // Ignore history API restrictions in embedded frames
+  }
+}
+
+function formatJobTimestamp(iso: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 function buildKeepMapFromJob(job: JobStatusResponse): Record<number, number[]> {
@@ -53,6 +84,10 @@ function sameKeepMaps(a: Record<number, number[]>, b: Record<number, number[]>):
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [history, setHistory] = useState<JobSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(true);
+  const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
+
   const [files, setFiles] = useState<File[]>([]);
   const [mode, setMode] = useState<OutputMode>('color_clean');
   const [sensitivity, setSensitivity] = useState<number>(0.45);
@@ -66,6 +101,9 @@ export function App() {
   const [keepRegionsMap, setKeepRegionsMap] = useState<Record<number, number[]>>({});
   const [reprocessing, setReprocessing] = useState<boolean>(false);
 
+  // Export margin (0mm default avoids double borders on already-A4 flatbed scans)
+  const [exportMarginMm, setExportMarginMm] = useState<number>(0);
+
   const [job, setJob] = useState<JobStatusResponse | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [exporting, setExporting] = useState<boolean>(false);
@@ -76,11 +114,48 @@ export function App() {
   const [touchupStrokes, setTouchupStrokes] = useState<number>(0);
   const touchupRef = useRef<TouchupCanvasHandle | null>(null);
 
+  const refreshHistory = useCallback(async () => {
+    try {
+      const items = await fetchJobHistory(50);
+      setHistory(items);
+    } catch {
+      // Keep previous list if offline
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  const handleOpenJob = useCallback(async (jobId: string) => {
+    setError(null);
+    setActivePageIndex(0);
+    setViewerTab('compare');
+    setTouchupStrokes(0);
+    setReprocessing(false);
+    try {
+      const loaded = await fetchJobStatus(jobId);
+      setJob(loaded);
+      setTuneSensitivity(loaded.sensitivity);
+      setTuneMode(loaded.mode);
+      setKeepRegionsMap(buildKeepMapFromJob(loaded));
+      syncUrlJobId(loaded.job_id);
+    } catch (err) {
+      syncUrlJobId(null);
+      setError(err instanceof Error ? err.message : 'Could not open saved worksheet.');
+    }
+  }, []);
+
   useEffect(() => {
     fetchHealth()
       .then(setHealth)
       .catch(() => setHealth(null));
-  }, []);
+    refreshHistory();
+
+    const params = new URLSearchParams(window.location.search);
+    const initialJobId = params.get('job');
+    if (initialJobId) {
+      handleOpenJob(initialJobId);
+    }
+  }, [refreshHistory, handleOpenJob]);
 
   useEffect(() => {
     if (!job || job.status === 'completed' || job.status === 'failed') {
@@ -96,9 +171,11 @@ export function App() {
           setTuneSensitivity(updated.sensitivity);
           setTuneMode(updated.mode);
           setKeepRegionsMap(buildKeepMapFromJob(updated));
+          refreshHistory();
         } else if (updated.status === 'failed') {
           setReprocessing(false);
           setError(updated.error || 'Processing failed.');
+          refreshHistory();
         }
       } catch (err) {
         setReprocessing(false);
@@ -107,7 +184,7 @@ export function App() {
     }, 350);
 
     return () => window.clearInterval(timer);
-  }, [job]);
+  }, [job, refreshHistory]);
 
   const handleSubmit = async () => {
     if (files.length === 0) return;
@@ -128,8 +205,11 @@ export function App() {
         autoDewarp,
         outputFormat,
       });
+      syncUrlJobId(created.job_id);
       setJob({
         job_id: created.job_id,
+        title: files[0]?.name || `Worksheet ${created.job_id.slice(0, 8)}`,
+        created_at: new Date().toISOString(),
         status: created.status,
         progress: 2,
         stage: 'queued',
@@ -144,6 +224,7 @@ export function App() {
         pdf_url: null,
         error: null,
       });
+      refreshHistory();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload worksheet.');
     } finally {
@@ -190,6 +271,26 @@ export function App() {
     setTouchupStrokes(0);
     setReprocessing(false);
     setKeepRegionsMap({});
+    syncUrlJobId(null);
+    refreshHistory();
+  };
+
+  const handleDeleteHistoryItem = async (jobId: string, event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (deletingJobId) return;
+    setDeletingJobId(jobId);
+    setError(null);
+    try {
+      await deleteJobRecord(jobId);
+      setHistory((prev) => prev.filter((item) => item.job_id !== jobId));
+      if (job?.job_id === jobId) {
+        handleReset();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete saved worksheet.');
+    } finally {
+      setDeletingJobId(null);
+    }
   };
 
   const activePage = job?.results[activePageIndex] ?? null;
@@ -231,6 +332,7 @@ export function App() {
     const updated = await savePageTouchup(job.job_id, activePage.page, canvasBlob);
     setJob(updated);
     setTouchupStrokes(0);
+    refreshHistory();
     return updated;
   };
 
@@ -257,7 +359,7 @@ export function App() {
       } else if (touchupRef.current && touchupStrokes > 0) {
         const canvasBlob = await touchupRef.current.exportBlob();
         if (canvasBlob) {
-          const a4Blob = await exportCanvasToA4(canvasBlob, format, 15);
+          const a4Blob = await exportCanvasToA4(canvasBlob, format, exportMarginMm);
           triggerDownload(a4Blob, `worksheet_p${activePage.page}_a4.${format}`);
           return;
         }
@@ -265,8 +367,8 @@ export function App() {
 
       const url =
         format === 'pdf'
-          ? `/api/v1/jobs/${job.job_id}/result?format=pdf&fit_a4=true`
-          : `/api/v1/jobs/${job.job_id}/result?format=png&page=${activePage.page}&fit_a4=true`;
+          ? `/api/v1/jobs/${job.job_id}/result?format=pdf&fit_a4=true&margin_mm=${exportMarginMm}`
+          : `/api/v1/jobs/${job.job_id}/result?format=png&page=${activePage.page}&fit_a4=true&margin_mm=${exportMarginMm}`;
       const res = await fetch(url);
       if (!res.ok) {
         throw new Error(`Export failed (${res.status})`);
@@ -311,7 +413,7 @@ export function App() {
                 className="btn btn-secondary"
                 onClick={handleReset}
               >
-                New Upload
+                History &amp; New Upload
               </button>
             )}
           </div>
@@ -424,6 +526,93 @@ export function App() {
                 </button>
               </div>
             </section>
+
+            {!historyLoading && history.length > 0 && (
+              <section
+                className="history-section"
+                id="recent-worksheets-panel"
+                aria-label="Recent worksheets"
+              >
+                <div className="history-header">
+                  <div>
+                    <h2 className="history-title">Recent Worksheets</h2>
+                    <p className="history-sub">
+                      Saved automatically on disk — persists across browser reloads and server
+                      restarts.
+                    </p>
+                  </div>
+                  <span className="history-count">
+                    {history.length} {history.length === 1 ? 'record' : 'records'}
+                  </span>
+                </div>
+
+                <div className="history-grid">
+                  {history.map((item) => (
+                    <div
+                      key={item.job_id}
+                      id={`history-card-${item.job_id.slice(0, 8)}`}
+                      role="button"
+                      tabIndex={0}
+                      className="history-card"
+                      onClick={() => handleOpenJob(item.job_id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleOpenJob(item.job_id);
+                        }
+                      }}
+                    >
+                      <div className="history-thumb-wrap">
+                        {item.thumbnail_url ? (
+                          <img
+                            className="history-thumb"
+                            src={item.thumbnail_url}
+                            alt={item.title}
+                            loading="lazy"
+                          />
+                        ) : (
+                          <span className="history-thumb-placeholder">A4</span>
+                        )}
+                      </div>
+
+                      <div className="history-card-body">
+                        <div className="history-card-title" title={item.title}>
+                          {item.title}
+                        </div>
+                        <div className="history-card-meta">
+                          <span>
+                            {item.page_count} {item.page_count === 1 ? 'page' : 'pages'}
+                          </span>
+                          <span>·</span>
+                          <span>{item.mode === 'bw_print' ? 'B&W' : 'Color'}</span>
+                          <span>·</span>
+                          <span>T {item.sensitivity.toFixed(2)}</span>
+                        </div>
+                        <div className="history-card-footer">
+                          <span className={`history-status ${item.status}`}>{item.status}</span>
+                          {item.created_at && (
+                            <span className="history-date">
+                              {formatJobTimestamp(item.created_at)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="icon-remove-btn history-delete-btn"
+                        aria-label={`Delete ${item.title}`}
+                        title="Delete saved worksheet"
+                        disabled={deletingJobId === item.job_id}
+                        onClick={(e) => handleDeleteHistoryItem(item.job_id, e)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
           </>
         )}
 
@@ -492,8 +681,8 @@ export function App() {
               </div>
 
               <div className="viewer-toolbar-right">
-                <span className="export-meta">
-                  Rev {job.revision} · {job.mode} · Threshold {job.sensitivity.toFixed(2)}
+                <span className="export-meta" title={job.title}>
+                  {job.title} · Rev {job.revision} · {job.mode} · T {job.sensitivity.toFixed(2)}
                 </span>
               </div>
             </div>
@@ -627,10 +816,36 @@ export function App() {
             </div>
 
             <div className="export-bar">
-              <div className="export-meta">
-                A4 Print Layout · 2480×3508 px (300 DPI) · 15mm margins
-                {touchupStrokes > 0 ? ` · ${touchupStrokes} manual canvas edits included` : ''}
+              <div className="export-left">
+                <div className="export-meta">
+                  A4 Print Layout · 2480×3508 px (300 DPI) ·{' '}
+                  {exportMarginMm === 0
+                    ? 'Full A4 (0mm extra border)'
+                    : `${exportMarginMm}mm print margins`}
+                  {touchupStrokes > 0 ? ` · ${touchupStrokes} manual canvas edits included` : ''}
+                </div>
+                <div className="export-margin-row">
+                  <span className="export-margin-label">Extra Border</span>
+                  <div
+                    className="segmented segmented-xs"
+                    role="group"
+                    aria-label="A4 export extra border margin"
+                  >
+                    {MARGIN_OPTIONS.map((mm) => (
+                      <button
+                        key={mm}
+                        id={`export-margin-${mm}`}
+                        type="button"
+                        className={exportMarginMm === mm ? 'active' : ''}
+                        onClick={() => setExportMarginMm(mm)}
+                      >
+                        {mm === 0 ? '0mm (Full A4)' : `${mm}mm`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
+
               <div className="export-actions">
                 <a
                   id="download-raw-png-link"

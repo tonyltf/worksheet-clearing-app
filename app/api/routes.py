@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -19,6 +20,7 @@ from app.schemas import (
     JobRecord,
     JobReprocessRequest,
     JobStatusResponse,
+    JobSummary,
     OutputFormat,
     OutputMode,
 )
@@ -36,6 +38,16 @@ def _parse_bool(raw: object, default: bool) -> bool:
     if isinstance(raw, bool):
         return raw
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+@router.get("/jobs", response_model=list[JobSummary])
+def list_jobs(
+    limit: int = Query(default=50, ge=1, le=200),
+    settings: Settings = Depends(get_settings),
+) -> list[JobSummary]:
+    """List saved worksheet jobs from persistent storage, newest first."""
+    storage = JobStorage(settings)
+    return [rec.to_summary(api_prefix=settings.api_prefix) for rec in storage.list_jobs(limit=limit)]
 
 
 @router.post(
@@ -99,17 +111,19 @@ async def create_job(
     auto_dewarp = _parse_bool(form.get("auto_dewarp"), default=True)
     fit_a4 = _parse_bool(form.get("fit_a4"), default=False)
     try:
-        margin_mm = float(form.get("margin_mm", settings.default_margin_mm))
+        margin_mm = float(form.get("margin_mm", 0.0))
     except (TypeError, ValueError):
-        margin_mm = settings.default_margin_mm
+        margin_mm = 0.0
 
     job_id = str(uuid.uuid4())
     storage = JobStorage(settings)
     saved_inputs: list[str] = []
+    source_names: list[str] = []
     page_counter = 0
 
     for upload in uploads:
         filename = upload.filename or f"page_{page_counter + 1}.png"
+        source_names.append(Path(filename).name)
         ext = Path(filename).suffix.lower()
         if ext and ext not in ALLOWED_EXTENSIONS:
             raise HTTPException(
@@ -160,8 +174,16 @@ async def create_job(
             saved_name = storage.save_input_file(job_id, page_counter, filename, data)
             saved_inputs.append(saved_name)
 
+    title = (
+        source_names[0]
+        if len(source_names) == 1
+        else f"{source_names[0]} (+{len(source_names) - 1} more)"
+    )
+
     record = JobRecord(
         job_id=job_id,
+        title=title,
+        created_at=datetime.now(UTC).isoformat(),
         status="queued",
         progress=0,
         stage="queued",
@@ -194,6 +216,18 @@ def get_job_status(
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
     return record.to_status_response(api_prefix=settings.api_prefix)
+
+
+@router.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_job(
+    job_id: str,
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """Delete a persisted job record and its files from storage."""
+    storage = JobStorage(settings)
+    if not storage.delete_job(job_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(
@@ -290,7 +324,7 @@ def download_job_result(
     format: Literal["png", "pdf"] | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     fit_a4: bool = Query(default=False),
-    margin_mm: float = Query(default=15.0, ge=0.0, le=50.0),
+    margin_mm: float = Query(default=0.0, ge=0.0, le=50.0),
     settings: Settings = Depends(get_settings),
 ) -> Response:
     """Download the final processed result (PNG page or multi-page A4 PDF)."""
@@ -368,7 +402,7 @@ def download_job_result(
 async def export_touchup_a4(
     file: UploadFile = File(...),
     output_format: Literal["png", "pdf"] = Form(default="png"),
-    margin_mm: float = Form(default=15.0),
+    margin_mm: float = Form(default=0.0, ge=0.0, le=50.0),
 ) -> Response:
     """Pack a manually touched-up canvas image onto a 300 DPI A4 PNG (2480x3508) or PDF."""
     data = await file.read()

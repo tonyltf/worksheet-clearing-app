@@ -29,8 +29,23 @@ export interface JobCreateResponse {
   page_count: number;
 }
 
+export interface JobSummary {
+  job_id: string;
+  title: string;
+  created_at: string;
+  status: JobStatus;
+  progress: number;
+  page_count: number;
+  mode: OutputMode;
+  sensitivity: number;
+  revision: number;
+  thumbnail_url: string | null;
+}
+
 export interface JobStatusResponse {
   job_id: string;
+  title: string;
+  created_at: string;
   status: JobStatus;
   progress: number;
   stage: string;
@@ -76,6 +91,23 @@ export async function fetchHealth(): Promise<HealthResponse> {
     throw new Error(`Healthcheck failed (${res.status})`);
   }
   return res.json();
+}
+
+export async function fetchJobHistory(limit = 50): Promise<JobSummary[]> {
+  const res = await fetch(`/api/v1/jobs?limit=${encodeURIComponent(String(limit))}`);
+  if (!res.ok) {
+    throw new Error(`Failed loading history (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function deleteJobRecord(jobId: string): Promise<void> {
+  const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok && res.status !== 204) {
+    throw new Error(`Failed deleting worksheet (${res.status})`);
+  }
 }
 
 export async function createClearingJob(options: CreateJobOptions): Promise<JobCreateResponse> {
@@ -133,7 +165,7 @@ export async function fetchJobStatus(jobId: string): Promise<JobStatusResponse> 
 export async function exportCanvasToA4(
   canvasBlob: Blob,
   format: OutputFormat,
-  marginMm = 15,
+  marginMm = 0,
 ): Promise<Blob> {
   const form = new FormData();
   form.append('file', canvasBlob, 'touchup.png');

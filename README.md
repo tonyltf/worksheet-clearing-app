@@ -9,9 +9,10 @@ Self-hosted web service and REST API for restoring photographed or scanned schoo
   2. **Illumination Normalization (`s2_illumination.py`):** Per-channel `7×7` dilation + large-kernel median illumination removal while protecting solid colored diagrams/illustrations (no pre-segmentation binary thresholding).
   3. **Tiled Semantic Handwriting Segmentation (`s3_segment.py`):** Native-resolution overlapping tiled inference (`512×512` or `1024×1024`, `64 px` Hann-blended overlap) using 4-class **IS-Net ONNX** (`guoguo27/handwriting-segmenter`, Apache-2.0) fused with thin chromatic pen detection.
   4. **Rule-Protected Mask Refinement & Hybrid LaMa Inpainting (`s4_inpaint.py`):** Morphological printed-rule guard (protects horizontal underlines, box edges, and table dividers), dual-threshold hysteresis + ink-aware halo completion, clickable section extraction, local paper fill for isolated blank-paper strokes, and native-resolution **LaMa ONNX** (`Carve/LaMa-ONNX`) reconstruction for strokes crossing printed lines/text.
-  5. **Print Post-Processing & A4 Export (`s5_postprocess.py`):** `color_clean` (snaps `L > 240` paper to `#FFFFFF` while preserving colors), `bw_print`, 300 DPI A4 canvas packing (`2480×3508` px with 15 mm margins), lossless PNG, and multi-page A4 PDF (`img2pdf`).
-- **Post-Upload Fine-Tuning (No Re-upload Needed):** Caches Stage 2 & 3 intermediates so adjusting **Sensitivity** (`0.10–0.90`), switching **Color Clean / B&W Print**, or toggling detected regions only re-runs Stages 4 & 5.
-- **Interactive Per-Section Erase / Keep Selector:** Click any detected handwriting region on the page to toggle between **ERASE** (dashed red) and **KEEP** (solid green) — ideal for preserving printed illustrations or diagrams.
+  5. **Print Post-Processing & A4 Export (`s5_postprocess.py`):** `color_clean` (snaps `L > 240` paper to `#FFFFFF` while preserving colors), `bw_print`, 300 DPI A4 canvas packing (`2480×3508` px with configurable extra border — defaults to `0 mm` Full A4 so already-A4 scans don't shrink, with `5 / 10 / 15 mm` presets for cropped camera captures), lossless PNG, and multi-page A4 PDF (`img2pdf`).
+- **Persistent Records & Session History:** Every uploaded worksheet is saved on disk under `storage/<job_id>/` and listed in the **Recent Worksheets** panel (survives browser refreshes and server restarts; active jobs also sync with `?job=<id>` in the URL).
+- **Post-Upload Fine-Tuning (No Re-upload Needed):** Caches Stage 2 & 3 intermediates so adjusting **Sensitivity** (`0.10–0.90`), switching **Color Clean / B&W Print**, or toggling detected regions only re-runs Stages 4 & 5 (on **This Page** or **All Pages**).
+- **Interactive Per-Section Erase / Keep Selector:** Click any detected handwriting region box, its `#ID ERASE/KEEP` headline badge, or any row in the synchronized side list to toggle between **ERASE** (dashed red) and **KEEP** (solid green) — even when regions overlap.
 - **4-Tool Manual Touch-Up & Draw Studio:** HTML5 Canvas tools (`White Eraser`, `Restore Original`, `Draw Pen` with ink colors, and `Add Text`) with Undo/Redo/Reset; edits persist across page switches and are included in multi-page A4 PDF exports.
 
 ---
@@ -91,20 +92,22 @@ INPAINT_BACKEND=opencv .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 | Method & Endpoint | Description |
 | --- | --- |
 | `GET /health` | Service status, active device, and loaded ONNX model flags (`segment_model_loaded`, `lama_model_loaded`) |
+| `GET /api/v1/jobs` | List saved worksheet records from disk (`storage/*/job.json`), newest first, with thumbnails and metadata |
 | `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`). Returns `202 Accepted` |
 | `GET /api/v1/jobs/{job_id}` | Poll status, progress (`0–100`), active stage, `revision`, artifact URLs, and per-page detected `regions` |
-| `POST /api/v1/jobs/{job_id}/reprocess` | Re-apply `sensitivity`, `mode`, and/or `keep_regions` using cached Stage 2 & 3 intermediates (skips Stages 1–3) |
+| `DELETE /api/v1/jobs/{job_id}` | Permanently delete a saved worksheet record and all its stored files |
+| `POST /api/v1/jobs/{job_id}/reprocess` | Re-apply `sensitivity`, `mode`, and/or `keep_regions` (single `page` or all pages) using cached Stage 2 & 3 intermediates |
 | `POST /api/v1/jobs/{job_id}/pages/{page}/touchup` | Save manual HTML5 Canvas edits for a page so multi-page PDF exports include them |
 | `GET /api/v1/jobs/{job_id}/files/{filename}` | Download an individual PNG or PDF artifact |
-| `GET /api/v1/jobs/{job_id}/result` | Download final cleaned page PNG (`?format=png&page=1&fit_a4=true`) or full multi-page A4 PDF (`?format=pdf&fit_a4=true`) |
-| `POST /api/v1/export/a4` | Pack any uploaded PNG canvas onto a 300 DPI A4 (`2480×3508` px) PNG or PDF with configurable `margin_mm` |
+| `GET /api/v1/jobs/{job_id}/result` | Download final cleaned page PNG or multi-page A4 PDF (`?format=png|pdf&page=1&fit_a4=true&margin_mm=0`) |
+| `POST /api/v1/export/a4` | Pack any uploaded PNG canvas onto a 300 DPI A4 (`2480×3508` px) PNG or PDF with configurable `margin_mm` (default `0.0`) |
 
 ---
 
 ## Testing & Linting
 
 ```bash
-# Run all 26 unit & integration tests (Stages 1–5, IS-Net ONNX, LaMa ONNX line continuity, API, PDF, Redis worker)
+# Run all 28 unit & integration tests (Stages 1–5, IS-Net ONNX, LaMa ONNX line continuity, API, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

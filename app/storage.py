@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 
 import redis
@@ -58,6 +60,8 @@ class JobStorage:
         return d / "job.json"
 
     def save_job(self, record: JobRecord) -> None:
+        if not record.created_at:
+            record.created_at = datetime.now(UTC).isoformat()
         payload = record.model_dump_json()
         json_path = self._job_json_path(record.job_id)
         tmp_path = json_path.with_suffix(".json.tmp")
@@ -81,7 +85,54 @@ class JobStorage:
         json_path = self.job_dir(job_id) / "job.json"
         if not json_path.exists():
             return None
-        return JobRecord.model_validate(json.loads(json_path.read_text(encoding="utf-8")))
+        record = JobRecord.model_validate(json.loads(json_path.read_text(encoding="utf-8")))
+        if not record.created_at:
+            mtime = datetime.fromtimestamp(json_path.stat().st_mtime, tz=UTC)
+            record.created_at = mtime.isoformat()
+        return record
+
+    def list_jobs(self, limit: int = 50) -> list[JobRecord]:
+        """Return saved job records from disk sorted newest-first."""
+        records: list[tuple[float, JobRecord]] = []
+        if not self.root.exists():
+            return []
+
+        for entry in self.root.iterdir():
+            if not entry.is_dir() or not SAFE_FILENAME_RE.match(entry.name):
+                continue
+            json_path = entry / "job.json"
+            if not json_path.is_file():
+                continue
+            try:
+                rec = JobRecord.model_validate(json.loads(json_path.read_text(encoding="utf-8")))
+                mtime = json_path.stat().st_mtime
+                if not rec.created_at:
+                    rec.created_at = datetime.fromtimestamp(mtime, tz=UTC).isoformat()
+                records.append((mtime, rec))
+            except Exception:
+                continue
+
+        records.sort(key=lambda item: (item[1].created_at, item[0]), reverse=True)
+        return [rec for _, rec in records[:limit]]
+
+    def delete_job(self, job_id: str) -> bool:
+        """Delete a persisted job record and all its uploaded/processed files."""
+        if not SAFE_FILENAME_RE.match(job_id):
+            return False
+        target_dir = self.job_dir(job_id)
+        existed = target_dir.exists()
+        if existed:
+            shutil.rmtree(target_dir, ignore_errors=True)
+
+        client = self._get_redis()
+        if client is not None:
+            client.delete(
+                f"worksheet:job:{job_id}",
+                f"worksheet:job:{job_id}:pages",
+                f"worksheet:job:{job_id}:done_count",
+                f"worksheet:job:{job_id}:expected_count",
+            )
+        return existed
 
     def save_input_file(self, job_id: str, page_index: int, original_name: str, data: bytes) -> str:
         ext = Path(original_name).suffix.lower()

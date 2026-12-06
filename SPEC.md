@@ -140,9 +140,13 @@ worksheet-clearing-app/
 - **Request:** `multipart/form-data` with `file` (PNG exported from HTML5 Canvas).
 - **Response (`200 OK`):** Overwrites `page_{page}_clean.png`, refreshes the multi-page PDF if present, bumps `revision`, and returns updated `JobStatusResponse`.
 
+### `GET /api/v1/jobs` & `DELETE /api/v1/jobs/{job_id}`
+- `GET /api/v1/jobs?limit=50`: Lists persisted jobs from disk (`storage/*/job.json`) sorted newest-first (`job_id`, `title`, `created_at`, `status`, `page_count`, `mode`, `sensitivity`, `revision`, `thumbnail_url`).
+- `DELETE /api/v1/jobs/{job_id}`: Deletes a saved job directory and its Redis state (`204 No Content`).
+
 ### `GET /api/v1/jobs/{job_id}/result` & `POST /api/v1/export/a4`
-- `GET /api/v1/jobs/{job_id}/result?format=png|pdf&page=1&fit_a4=true&margin_mm=15`: Downloads a single A4 PNG page or the full multi-page A4 PDF (including saved manual touch-ups).
-- `POST /api/v1/export/a4`: Packs a single uploaded canvas image onto a 300 DPI A4 PNG or PDF.
+- `GET /api/v1/jobs/{job_id}/result?format=png|pdf&page=1&fit_a4=true&margin_mm=0`: Downloads a single A4 PNG page or the full multi-page A4 PDF (including saved manual touch-ups). Defaults to `margin_mm=0` (Full A4) so already-A4 scans do not shrink; optional `5 / 10 / 15 mm` borders can be added for tightly cropped camera photos.
+- `POST /api/v1/export/a4`: Packs a single uploaded canvas image onto a 300 DPI A4 PNG or PDF (`margin_mm` defaults to `0.0`).
 
 ---
 

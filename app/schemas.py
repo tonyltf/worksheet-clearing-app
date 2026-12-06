@@ -58,10 +58,27 @@ class JobReprocessRequest(BaseModel):
     page: int | None = Field(default=None, ge=1)
 
 
+class JobSummary(BaseModel):
+    """Compact summary for the Recent Worksheets history list."""
+
+    job_id: str
+    title: str = ""
+    created_at: str = ""
+    status: JobStatus
+    progress: int = Field(default=0, ge=0, le=100)
+    page_count: int = Field(default=0, ge=0)
+    mode: OutputMode = "color_clean"
+    sensitivity: float = Field(default=0.45, ge=0.1, le=0.9)
+    revision: int = Field(default=1, ge=1)
+    thumbnail_url: str | None = None
+
+
 class JobStatusResponse(BaseModel):
     """Detailed status and generated artifact URLs for a processing job."""
 
     job_id: str
+    title: str = ""
+    created_at: str = ""
     status: JobStatus
     progress: int = Field(default=0, ge=0, le=100)
     stage: str = "queued"
@@ -81,6 +98,8 @@ class JobRecord(BaseModel):
     """Internal persisted representation of a job and its input files."""
 
     job_id: str
+    title: str = ""
+    created_at: str = ""
     status: JobStatus = "queued"
     progress: int = 0
     stage: str = "queued"
@@ -89,13 +108,31 @@ class JobRecord(BaseModel):
     auto_dewarp: bool = True
     output_format: OutputFormat = "png"
     fit_a4: bool = False
-    margin_mm: float = 15.0
+    margin_mm: float = 0.0
     revision: int = 1
     keep_regions: dict[int, list[int]] = Field(default_factory=dict)
     input_files: list[str] = Field(default_factory=list)
     results: list[PageResult] = Field(default_factory=list)
     pdf_filename: str | None = None
     error: str | None = None
+
+    def to_summary(self, api_prefix: str = "/api/v1") -> JobSummary:
+        suffix = f"?v={self.revision}" if self.revision > 1 else ""
+        thumb = None
+        if self.results:
+            thumb = f"{self.results[0].cleaned_url.split('?')[0]}{suffix}"
+        return JobSummary(
+            job_id=self.job_id,
+            title=self.title or f"Worksheet {self.job_id[:8]}",
+            created_at=self.created_at,
+            status=self.status,
+            progress=self.progress,
+            page_count=len(self.input_files),
+            mode=self.mode,
+            sensitivity=self.sensitivity,
+            revision=self.revision,
+            thumbnail_url=thumb,
+        )
 
     def to_status_response(self, api_prefix: str = "/api/v1") -> JobStatusResponse:
         suffix = f"?v={self.revision}" if self.revision > 1 else ""
@@ -118,6 +155,8 @@ class JobRecord(BaseModel):
         )
         return JobStatusResponse(
             job_id=self.job_id,
+            title=self.title or f"Worksheet {self.job_id[:8]}",
+            created_at=self.created_at,
             status=self.status,
             progress=self.progress,
             stage=self.stage,

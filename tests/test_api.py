@@ -199,3 +199,69 @@ def test_multipage_pdf_upload_and_touchup_export(
         assert pdf_out.status_code == 200
         assert pdf_out.headers["content-type"] == "application/pdf"
         assert pdf_out.content[:5] == b"%PDF-"
+
+
+def test_job_history_delete_and_full_a4_margin_default(tmp_path: Path) -> None:
+    import cv2
+
+    # Create an A4-ratio synthetic scan (1240x1754) with a printed header bar near the top
+    # (y=30..80 -> scaled 2x to y=60..160 at margin_mm=0, well inside the 177px margin_mm=15 band)
+    scan = np.full((1754, 1240, 3), 245, dtype=np.uint8)
+    cv2.rectangle(scan, (40, 30), (1200, 80), (40, 130, 35), thickness=-1)
+
+    settings = Settings(
+        storage_dir=tmp_path / "storage",
+        models_dir=tmp_path / "models",
+        queue_mode="inline",
+        inpaint_backend="opencv",
+    )
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        create_resp = client.post(
+            "/api/v1/jobs",
+            files=[("files[]", ("math_sheet_a4.png", export_png_bytes(scan), "image/png"))],
+            data={"mode": "color_clean", "auto_dewarp": "false", "output_format": "png"},
+        )
+        assert create_resp.status_code == 202
+        job_id = create_resp.json()["job_id"]
+
+        done = _wait_for_completion(client, job_id)
+        assert done["status"] == "completed"
+        assert done["title"] == "math_sheet_a4.png"
+        assert done["created_at"]
+
+        # History endpoint persists and lists the saved record
+        hist_resp = client.get("/api/v1/jobs")
+        assert hist_resp.status_code == 200
+        history = hist_resp.json()
+        assert len(history) == 1
+        assert history[0]["job_id"] == job_id
+        assert history[0]["title"] == "math_sheet_a4.png"
+        assert history[0]["thumbnail_url"] is not None
+
+        # Default A4 export uses margin_mm=0.0 -> header bar stays at y=60..160 (unshrunk)
+        full_a4_resp = client.get(f"/api/v1/jobs/{job_id}/result?format=png&page=1&fit_a4=true")
+        assert full_a4_resp.status_code == 200
+        full_a4 = cv2.imdecode(np.frombuffer(full_a4_resp.content, np.uint8), cv2.IMREAD_COLOR)
+        assert full_a4 is not None
+        assert full_a4.shape == (3508, 2480, 3)
+        assert int(full_a4[110, 1240].mean()) < 180, (
+            "Default margin_mm=0 should preserve full A4 scale without adding a 15mm border"
+        )
+
+        # Explicit margin_mm=15 adds a 177px pure white border -> y=110 is now blank white margin
+        margined_resp = client.get(
+            f"/api/v1/jobs/{job_id}/result?format=png&page=1&fit_a4=true&margin_mm=15"
+        )
+        assert margined_resp.status_code == 200
+        margined = cv2.imdecode(np.frombuffer(margined_resp.content, np.uint8), cv2.IMREAD_COLOR)
+        assert margined is not None
+        assert margined.shape == (3508, 2480, 3)
+        assert int(margined[110, 1240].mean()) == 255
+
+        # Delete removes the record from disk and history
+        del_resp = client.delete(f"/api/v1/jobs/{job_id}")
+        assert del_resp.status_code == 204
+        assert client.get(f"/api/v1/jobs/{job_id}").status_code == 404
+        assert client.get("/api/v1/jobs").json() == []
