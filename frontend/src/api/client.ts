@@ -72,6 +72,9 @@ export interface ReprocessJobOptions {
 export interface HealthResponse {
   status: string;
   device: string;
+  configured_device?: string;
+  active_provider?: string;
+  available_providers?: string[];
   queue_mode: string;
   lama_model_loaded: boolean;
   segment_model_loaded: boolean;

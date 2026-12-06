@@ -1,0 +1,63 @@
+"""Unit tests for ONNX Runtime device & execution provider resolution (CPU/CUDA/ROCm/MIGraphX/DML)."""
+
+from __future__ import annotations
+
+from app.pipeline.runtime import describe_active_device, resolve_ort_providers
+
+
+def test_resolve_providers_cpu_always_uses_cpu() -> None:
+    avail = ["ROCMExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert resolve_ort_providers("cpu", available=avail) == ["CPUExecutionProvider"]
+    label, providers = describe_active_device("cpu", available=avail)
+    assert label == "cpu"
+    assert providers == ["CPUExecutionProvider"]
+
+
+def test_resolve_providers_rocm_and_migraphx_for_amd_gpu() -> None:
+    rocm_avail = ["ROCMExecutionProvider", "MIGraphXExecutionProvider", "CPUExecutionProvider"]
+    assert resolve_ort_providers("rocm", available=rocm_avail) == [
+        "ROCMExecutionProvider",
+        "MIGraphXExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert resolve_ort_providers("migraphx", available=rocm_avail) == [
+        "MIGraphXExecutionProvider",
+        "ROCMExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert describe_active_device("rocm", available=rocm_avail)[0] == "rocm"
+    assert describe_active_device("migraphx", available=rocm_avail)[0] == "migraphx"
+
+    # If only MIGraphX is installed, DEVICE=rocm still activates MIGraphX with CPU fallback
+    migraphx_only = ["MIGraphXExecutionProvider", "CPUExecutionProvider"]
+    assert resolve_ort_providers("rocm", available=migraphx_only) == [
+        "MIGraphXExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert describe_active_device("rocm", available=migraphx_only)[0] == "migraphx"
+
+
+def test_resolve_providers_auto_picks_best_available_gpu() -> None:
+    assert describe_active_device("auto", available=["CPUExecutionProvider"])[0] == "cpu"
+    assert (
+        describe_active_device("auto", available=["ROCMExecutionProvider", "CPUExecutionProvider"])[0]
+        == "rocm"
+    )
+    assert (
+        describe_active_device("auto", available=["DmlExecutionProvider", "CPUExecutionProvider"])[0]
+        == "dml"
+    )
+    assert (
+        describe_active_device(
+            "auto",
+            available=["CUDAExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"],
+        )[0]
+        == "cuda"
+    )
+
+
+def test_resolve_providers_falls_back_cleanly_when_gpu_ep_missing() -> None:
+    cpu_only = ["CPUExecutionProvider"]
+    for dev in ("cuda", "rocm", "migraphx", "dml", "auto"):
+        assert resolve_ort_providers(dev, available=cpu_only) == ["CPUExecutionProvider"]
+        assert describe_active_device(dev, available=cpu_only)[0] == "cpu"

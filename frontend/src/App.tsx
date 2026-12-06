@@ -400,7 +400,15 @@ export function App() {
           </div>
 
           <div className="header-actions">
-            <div className="engine-status" id="engine-status-pill">
+            <div
+              className="engine-status"
+              id="engine-status-pill"
+              title={
+                health?.active_provider
+                  ? `Active ONNX Runtime Provider: ${health.active_provider}`
+                  : undefined
+              }
+            >
               <span className={`status-dot ${health ? '' : 'offline'}`} />
               {health
                 ? `${health.segment_model_loaded ? 'IS-Net' : 'Heuristic'} + ${health.lama_model_loaded ? 'LaMa ONNX' : 'CV'} · ${health.device.toUpperCase()}`

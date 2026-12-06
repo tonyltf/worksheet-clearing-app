@@ -10,6 +10,7 @@ OutputMode = Literal["color_clean", "bw_print"]
 OutputFormat = Literal["png", "pdf"]
 JobStatus = Literal["queued", "processing", "completed", "failed"]
 RegionAction = Literal["erase", "keep"]
+DeviceType = Literal["auto", "cpu", "cuda", "rocm", "migraphx", "dml"]
 
 
 class DetectedRegion(BaseModel):

@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router as api_router
 from app.config import Settings, get_settings
+from app.pipeline.runtime import describe_active_device, get_available_ort_providers
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -37,9 +38,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.get("/health", tags=["system"])
     def healthcheck() -> dict[str, object]:
+        available_providers = get_available_ort_providers()
+        active_device, resolved_providers = describe_active_device(
+            device=cfg.device,
+            available=available_providers,
+        )
         return {
             "status": "ok",
-            "device": cfg.device,
+            "device": active_device,
+            "configured_device": cfg.device,
+            "active_provider": resolved_providers[0] if resolved_providers else "CPUExecutionProvider",
+            "available_providers": available_providers,
             "queue_mode": cfg.queue_mode,
             "lama_model_loaded": cfg.resolve_lama_model() is not None,
             "segment_model_loaded": cfg.resolve_segment_model() is not None,

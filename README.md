@@ -62,7 +62,7 @@ Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DEVICE` | `cpu` | Inference device: `cpu` or `cuda` (install `onnxruntime-gpu` for NVIDIA CUDA acceleration) |
+| `DEVICE` | `auto` | Inference device: `auto` (picks first available GPU EP, else CPU), `cpu`, `cuda` (NVIDIA), `rocm` / `migraphx` (AMD ROCm on Linux), or `dml` (Windows DirectML) |
 | `INPAINT_BACKEND` | `auto` | `auto` (uses LaMa ONNX if present), `onnx`, `simple_lama`, or `opencv` (fast ~1–2 s CPU fallback with line bridging) |
 | `QUEUE_MODE` | `inline` | `inline` (single-process multi-page thread pool) or `redis` (horizontal page-level fan-out/fan-in across workers) |
 | `PAGE_CONCURRENCY` | `2` | Pages processed concurrently inside `uvicorn` when `QUEUE_MODE=inline` (shares 1 ONNX model copy in RAM) |
@@ -74,6 +74,19 @@ Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
 | `MAX_PDF_PAGES` | `30` | Maximum pages expanded per upload batch |
 | `MAX_PDF_UPLOAD_BYTES` | `52428800` | Max PDF upload size (50 MB; images are capped at 20 MB each) |
 
+**AMD Radeon GPU Acceleration on Ubuntu (ROCm — e.g. Radeon 890M / RDNA 3 / 3.5):**
+```bash
+# 1. Ensure ROCm (6.3+ recommended for Radeon 890M / gfx1150) is installed and user is in video & render groups
+# 2. Replace CPU onnxruntime with AMD's ROCm wheel matching your installed ROCm version (example: 6.4.2):
+uv pip uninstall --python .venv/bin/python onnxruntime
+uv pip install --python .venv/bin/python onnxruntime-rocm -f https://repo.radeon.com/rocm/manylinux/rocm-rel-6.4.2/
+
+# 3. Verify ROCMExecutionProvider is detected and launch (DEVICE=auto or DEVICE=rocm)
+.venv/bin/python -c "import onnxruntime as ort; print(ort.get_available_providers())"
+DEVICE=rocm .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+*(If a GPU op fails to initialize, ClearSheet logs a warning and falls back safely to `CPUExecutionProvider`. Check `/health` or hover the header status pill to see the active execution provider.)*
+
 **Horizontal scaling for multi-page PDFs (`QUEUE_MODE=redis`):**
 ```bash
 # Scale to 4 parallel workers across pages of the same multi-page PDF
@@ -82,7 +95,7 @@ docker compose up --build --scale worker=4
 
 **Fast CPU-only mode** (keeps full IS-Net ONNX segmentation, runs ~50× faster Stage 4 on CPU):
 ```bash
-INPAINT_BACKEND=opencv .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 ---
@@ -91,7 +104,7 @@ INPAINT_BACKEND=opencv .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 | Method & Endpoint | Description |
 | --- | --- |
-| `GET /health` | Service status, active device, and loaded ONNX model flags (`segment_model_loaded`, `lama_model_loaded`) |
+| `GET /health` | Service status, active resolved `device` / `active_provider` / `available_providers`, and loaded ONNX model flags |
 | `GET /api/v1/jobs` | List saved worksheet records from disk (`storage/*/job.json`), newest first, with thumbnails and metadata |
 | `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`). Returns `202 Accepted` |
 | `GET /api/v1/jobs/{job_id}` | Poll status, progress (`0–100`), active stage, `revision`, artifact URLs, and per-page detected `regions` |
@@ -107,7 +120,7 @@ INPAINT_BACKEND=opencv .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 ## Testing & Linting
 
 ```bash
-# Run all 28 unit & integration tests (Stages 1–5, IS-Net ONNX, LaMa ONNX line continuity, API, history, PDF, Redis worker)
+# Run all 32 unit & integration tests (Stages 1–5, runtime providers, IS-Net ONNX, LaMa ONNX, API, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

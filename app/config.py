@@ -9,6 +9,8 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.schemas import DeviceType
+
 
 class Settings(BaseSettings):
     """Runtime settings for API, worker, and CV/ML pipeline."""
@@ -31,7 +33,7 @@ class Settings(BaseSettings):
     lama_model_path: Path | None = None
 
     # Inference & scaling settings
-    device: Literal["cpu", "cuda"] = "cpu"
+    device: DeviceType = "auto"
     tile_size: int = Field(default=512, ge=256, le=2048)
     tile_overlap: int = Field(default=64, ge=16, le=256)
     default_sensitivity: float = Field(default=0.45, ge=0.1, le=0.9)
@@ -56,7 +58,7 @@ class Settings(BaseSettings):
     max_pdf_upload_bytes: int = 50 * 1024 * 1024  # 50 MB per multi-page PDF
     max_pdf_pages: int = Field(default=30, ge=1, le=100)
     pdf_render_dpi: float = Field(default=300.0, ge=150.0, le=600.0)
-    default_margin_mm: float = 15.0
+    default_margin_mm: float = 0.0
 
     # Queue & state backend
     redis_url: str = "redis://localhost:6379/0"

@@ -9,6 +9,7 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from app.pipeline.runtime import DeviceType, create_ort_session
 from app.pipeline.s3_segment import (
     compute_tile_starts,
     create_blending_window,
@@ -375,29 +376,19 @@ class OnnxLamaBackend(InpaintingBackend):
     def __init__(
         self,
         model_path: str | Path,
-        device: Literal["cpu", "cuda"] = "cpu",
+        device: DeviceType = "auto",
         tile_size: int = 512,
         overlap: int = 64,
         intra_op_num_threads: int = 0,
     ) -> None:
-        import onnxruntime as ort
-
         self.model_path = Path(model_path)
         if not self.model_path.exists():
             raise FileNotFoundError(f"LaMa ONNX model not found: {self.model_path}")
 
-        available = ort.get_available_providers()
-        if device == "cuda" and "CUDAExecutionProvider" in available:
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        else:
-            providers = ["CPUExecutionProvider"]
-
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        if intra_op_num_threads > 0:
-            sess_opts.intra_op_num_threads = intra_op_num_threads
-        self.session = ort.InferenceSession(
-            str(self.model_path), sess_options=sess_opts, providers=providers
+        self.session = create_ort_session(
+            self.model_path,
+            device=device,
+            intra_op_num_threads=intra_op_num_threads,
         )
         inputs = self.session.get_inputs()
         self.image_input_name = inputs[0].name
@@ -626,7 +617,7 @@ class LinePreservingOpenCVBackend(InpaintingBackend):
 def load_inpainting_backend(
     model_path: str | Path | None = None,
     backend_preference: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto",
-    device: Literal["cpu", "cuda"] = "cpu",
+    device: DeviceType = "auto",
     intra_op_num_threads: int = 0,
 ) -> InpaintingBackend:
     """Resolve and instantiate the LaMa ONNX, simple-lama, or OpenCV fallback backend."""
@@ -658,7 +649,7 @@ def inpaint_worksheet(
     backend: InpaintingBackend | None = None,
     model_path: str | Path | None = None,
     backend_preference: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto",
-    device: Literal["cpu", "cuda"] = "cpu",
+    device: DeviceType = "auto",
     mask_is_binary: bool = False,
     printed_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:

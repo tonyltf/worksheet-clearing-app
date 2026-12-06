@@ -10,6 +10,8 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from app.pipeline.runtime import DeviceType, create_ort_session
+
 
 def _detect_chromatic_pen_strokes(tile_bgr: np.ndarray) -> np.ndarray:
     """Estimate smooth probability [0, 1] for thin colored pen/grading strokes (red, blue, green).
@@ -79,29 +81,19 @@ class OnnxSegmentationBackend(SegmentationBackend):
     def __init__(
         self,
         model_path: str | Path,
-        device: Literal["cpu", "cuda"] = "cpu",
+        device: DeviceType = "auto",
         normalize_mode: Literal["auto", "isnet", "zero_one", "imagenet"] = "auto",
         fuse_chromatic_pen: bool = True,
         intra_op_num_threads: int = 0,
     ) -> None:
-        import onnxruntime as ort
-
         self.model_path = Path(model_path)
         if not self.model_path.exists():
             raise FileNotFoundError(f"Segmentation ONNX model not found: {self.model_path}")
 
-        available = ort.get_available_providers()
-        if device == "cuda" and "CUDAExecutionProvider" in available:
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        else:
-            providers = ["CPUExecutionProvider"]
-
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        if intra_op_num_threads > 0:
-            sess_opts.intra_op_num_threads = intra_op_num_threads
-        self.session = ort.InferenceSession(
-            str(self.model_path), sess_options=sess_opts, providers=providers
+        self.session = create_ort_session(
+            self.model_path,
+            device=device,
+            intra_op_num_threads=intra_op_num_threads,
         )
         self.input_meta = self.session.get_inputs()[0]
         self.output_meta = self.session.get_outputs()[0]
@@ -196,12 +188,13 @@ class TorchSegmentationBackend(SegmentationBackend):
     def __init__(
         self,
         model_path: str | Path,
-        device: Literal["cpu", "cuda"] = "cpu",
+        device: DeviceType = "auto",
     ) -> None:
         import torch
 
         self.torch = torch
-        self.device = torch.device("cuda" if device == "cuda" and torch.cuda.is_available() else "cpu")
+        use_gpu = device in ("auto", "cuda", "rocm", "migraphx") and torch.cuda.is_available()
+        self.device = torch.device("cuda" if use_gpu else "cpu")
         self.model = torch.jit.load(str(model_path), map_location=self.device)
         self.model.eval()
 
@@ -358,7 +351,7 @@ def pad_to_tile_multiple(image: np.ndarray, tile_size: int) -> tuple[np.ndarray,
 
 def load_segmentation_backend(
     model_path: str | Path | None = None,
-    device: Literal["cpu", "cuda"] = "cpu",
+    device: DeviceType = "auto",
     intra_op_num_threads: int = 0,
 ) -> SegmentationBackend:
     """Instantiate the appropriate segmentation backend based on available model weights."""
@@ -382,7 +375,7 @@ def segment_handwriting_detailed(
     threshold: float = 0.45,
     backend: SegmentationBackend | None = None,
     model_path: str | Path | None = None,
-    device: Literal["cpu", "cuda"] = "cpu",
+    device: DeviceType = "auto",
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Run tiled segmentation and return ``(handwriting_prob_u8, printed_prob_u8 | None)``."""
     if image.dtype != np.uint8:
@@ -453,7 +446,7 @@ def segment_handwriting(
     threshold: float = 0.45,
     backend: SegmentationBackend | None = None,
     model_path: str | Path | None = None,
-    device: Literal["cpu", "cuda"] = "cpu",
+    device: DeviceType = "auto",
     return_binary: bool = False,
 ) -> np.ndarray:
     """Run native-resolution overlapping tiled handwriting segmentation.
