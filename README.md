@@ -93,14 +93,15 @@ Configure via environment variables or a `.env` file in the repo root (loaded au
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DEVICE` | `auto` | Inference device: `auto` (picks first available GPU EP, else CPU), `cpu`, `cuda` (NVIDIA), `rocm` / `migraphx` (AMD ROCm on Linux), or `dml` (Windows DirectML) |
+| `LAMA_DEVICE` | *(inherits `DEVICE`)* | Optional per-stage device override for Stage 4 LaMa ONNX (e.g. `LAMA_DEVICE=cpu` if a GPU EP has `DFT`/inpainting artifacts while keeping Stage 3 IS-Net on GPU) |
 | `INPAINT_BACKEND` | `auto` | `auto` (uses LaMa ONNX if present), `onnx`, `simple_lama`, or `opencv` (fast ~1–2 s CPU fallback with line bridging) |
 | `QUEUE_MODE` | `inline` | `inline` (single-process multi-page thread pool) or `redis` (horizontal page-level fan-out/fan-in across workers) |
 | `PAGE_CONCURRENCY` | `2` | Pages processed concurrently inside `uvicorn` when `QUEUE_MODE=inline` (shares 1 ONNX model copy in RAM) |
 | `ORT_INTRA_OP_NUM_THREADS` | `0` | ONNX Runtime CPU threads per session (`0` = auto-balanced across `PAGE_CONCURRENCY` in inline mode) |
 | `DATABASE_PATH` | `<storage>/clearsheet.db` | Optional override path for the WAL-mode SQLite metadata database (jobs & learned feedback) |
-| `MIGRAPHX_CACHE_DIR` | `<storage>/.migraphx_cache` | Persistent directory for compiled AMD MIGraphX `.mxr` graphs (avoids recompiling after restarts) |
+| `MIGRAPHX_CACHE_DIR` | `<storage>/.migraphx_cache` | Persistent directory for per-model compiled AMD MIGraphX `.mxr` graphs (avoids recompiling after restarts) |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URI when `QUEUE_MODE=redis` |
-| `TILE_SIZE` | `512` | Base tile size (`512` or `1024`; dynamic IS-Net auto-uses `1024` on pages `>= 1024 px`) |
+| `TILE_SIZE` | `512` | Base tile size (`512` or `1024`; dynamic IS-Net auto-uses `1024` on pages `>= 1024 px` and stays static `1024` on MIGraphX) |
 | `TILE_OVERLAP` | `64` | Overlap in pixels between adjacent tiles |
 | `PDF_RENDER_DPI` | `300.0` | Rasterization DPI for uploaded multi-page PDFs |
 | `MAX_PDF_PAGES` | `30` | Maximum pages expanded per upload batch |
@@ -138,7 +139,12 @@ podman compose -f docker-compose.yml -f compose.rocm.yml logs -f worker
 ```
 
 **Important ROCm / Podman notes:**
-- **First-run MIGraphX warmup (30–120 s):** On the very first job, `MIGraphXExecutionProvider` compiles IS-Net and LaMa ONNX graphs into GPU kernels and saves them in `/data/storage/.migraphx_cache` inside the `worksheet_storage` volume. Subsequent pages and container restarts load the cached `.mxr` graphs immediately.
+- **First-run MIGraphX warmup (30–120 s):** On the very first job, `MIGraphXExecutionProvider` compiles IS-Net and LaMa ONNX graphs in FP32 (`migraphx_fp16_enable=0`) into isolated per-model subdirectories under `/data/storage/.migraphx_cache/<model_stem>`. Subsequent pages and container restarts load the cached `.mxr` graphs immediately.
+- **Verifying GPU numerical parity:** If you ever see visual smearing on a particular AMD GPU architecture, run the parity check inside the worker container:
+  ```bash
+  podman compose -f docker-compose.yml -f compose.rocm.yml exec worker python scripts/verify_ort_parity.py
+  ```
+  If `lama_fp32.onnx` reports `MISMATCH` (due to LaMa's `DFT`/reflection-pad ops on your ROCm driver), set `LAMA_DEVICE=cpu` in `.env` to keep Stage 3 IS-Net GPU-accelerated while running Stage 4 LaMa cleanly on CPU.
 - **Fedora / `docker-compose` + rootless Podman group passthrough:** `compose.rocm.yml` uses the standard OCI annotation `run.oci.keep_original_groups: "1"` (instead of Podman-CLI-only `group_add: [keep-groups]`), so it works cleanly even when `podman compose` delegates to Docker's `docker-compose` plugin. If your Compose plugin strips `annotations` and you see permission errors on `/dev/kfd`, either add `annotations = ["run.oci.keep_original_groups=1"]` under `[containers]` in `~/.config/containers/containers.conf` or install native `podman-compose`.
 - **SELinux (Fedora/RHEL):** `compose.rocm.yml` sets `security_opt: [label=disable]` so containers can access `/dev/kfd` and `./models` out of the box. Alternatively, run `sudo setsebool -P container_use_devices 1` and remove `label=disable`.
 - **Optional `.env` overrides:** Add `HSA_OVERRIDE_GFX_VERSION=11.0.0` (only if your Radeon/Ryzen iGPU needs an architecture override) or `ROCR_VISIBLE_DEVICES=0` in `.env` — `compose.rocm.yml` forwards both automatically.
@@ -213,7 +219,7 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 ## Testing & Linting
 
 ```bash
-# Run all 46 unit & integration tests (Stages 1–5, SQLite metadata & migration, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
+# Run all 49 unit & integration tests (Stages 1–5, box/circled/operator guards, SQLite metadata & migration, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

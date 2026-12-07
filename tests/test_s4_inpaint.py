@@ -189,3 +189,90 @@ def test_line_continuity_onnx_lama_meets_psnr_and_ssim(lama_model_path: Path | N
     ssim = structural_similarity(clean_roi, inpainted_roi, channel_axis=2, data_range=255)
     assert psnr > 30.0, f"Expected LaMa ONNX PSNR > 30 dB on underline ROI, got {psnr:.2f} dB"
     assert ssim > 0.92, f"Expected LaMa ONNX SSIM > 0.92 on underline ROI, got {ssim:.4f}"
+
+
+def test_tilted_answer_box_walls_stay_strictly_separate_from_interior_handwriting() -> None:
+    import cv2
+
+    from app.pipeline.s4_inpaint import detect_printed_rules_detailed, refine_mask
+
+    h, w = 800, 1000
+    img = np.full((h, w, 3), 248, dtype=np.uint8)
+    # Draw thin gray rectangular answer box [  ] and a handwritten 'C' inside near its wall
+    cv2.rectangle(img, (320, 260), (420, 360), (115, 115, 115), 2)
+    cv2.putText(img, "C", (345, 335), cv2.FONT_HERSHEY_SCRIPT_SIMPLEX, 2.0, (120, 120, 120), 4)
+
+    # Tilt the whole sheet by 1.2 degrees to verify skew-tolerant box wall detection
+    rot = cv2.getRotationMatrix2D((w / 2, h / 2), 1.2, 1.0)
+    tilted = cv2.warpAffine(img, rot, (w, h), borderValue=(248, 248, 248))
+
+    _, box_borders, box_bboxes = detect_printed_rules_detailed(tilted)
+    assert len(box_bboxes) == 1, f"Expected 1 tilted answer box, got {box_bboxes}"
+    assert int(np.count_nonzero(box_borders)) > 200
+
+    # Simulate IS-Net falsely assigning prob=250 (and printed=0) to BOTH the box walls and 'C'
+    prob = np.zeros((h, w), dtype=np.uint8)
+    prob[245:375, 305:435] = 250
+    printed = np.zeros((h, w), dtype=np.uint8)
+
+    refined = refine_mask(
+        prob,
+        threshold=0.55,
+        dilation_iterations=2,
+        image_bgr=tilted,
+        printed_mask=printed,
+    )
+
+    # Box perimeter walls must be strictly excluded from the refined mask even at prob=250
+    box_wall_masked = int(np.count_nonzero((box_borders > 0) & (refined > 0)))
+    assert box_wall_masked == 0, f"Answer box walls leaked into mask: {box_wall_masked} px"
+    # Interior handwriting ('C') inside the box must still be masked for erasure
+    assert int(np.count_nonzero(refined[285:335, 345:395])) > 1000
+
+
+def test_circled_question_numbers_and_math_operators_protected() -> None:
+    import cv2
+
+    from app.pipeline.s4_inpaint import (
+        detect_printed_circled_numbers,
+        detect_printed_math_operators,
+        detect_printed_rules_detailed,
+    )
+
+    h, w = 800, 1200
+    img = np.full((h, w, 3), 248, dtype=np.uint8)
+
+    # 1. Printed circled numbers (1) and (2)
+    cv2.circle(img, (90, 120), 18, (25, 25, 25), 2, lineType=cv2.LINE_AA)
+    cv2.putText(img, "1", (82, 128), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (25, 25, 25), 2)
+    cv2.circle(img, (620, 120), 18, (25, 25, 25), 2, lineType=cv2.LINE_AA)
+    cv2.putText(img, "2", (612, 128), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (25, 25, 25), 2)
+
+    # 2. Standalone handwritten '0' (no inner glyph -> must NOT be treated as circled numeral)
+    cv2.circle(img, (900, 120), 18, (110, 110, 110), 2, lineType=cv2.LINE_AA)
+
+    # 3. Large irregular hand-drawn circle around an answer (must NOT be protected)
+    cv2.ellipse(img, (260, 560), (95, 70), 15, 0, 355, (70, 70, 70), 3)
+    cv2.putText(img, "5+4", (225, 570), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (25, 25, 25), 2)
+
+    # 4. Equation boxes [ ] + [ ] = [ ] with printed '+' and '=' between boxes
+    for bx in (180, 380, 580):
+        cv2.rectangle(img, (bx, 320), (bx + 120, 400), (95, 95, 95), 2)
+    cv2.putText(img, "+", (328, 372), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (20, 20, 20), 3)
+    cv2.putText(img, "=", (528, 372), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (20, 20, 20), 3)
+
+    circled = detect_printed_circled_numbers(img)
+    assert circled[120, 90] == 255, "Printed circled (1) must be protected"
+    assert circled[120, 620] == 255, "Printed circled (2) must be protected"
+    assert circled[120, 900] == 0, "Empty handwritten '0' must NOT be protected"
+    assert circled[560, 260] == 0, "Large hand-drawn answer circle must NOT be protected"
+
+    _, _, boxes = detect_printed_rules_detailed(img)
+    assert len(boxes) == 3
+    ops = detect_printed_math_operators(img, boxes)
+    assert int(np.count_nonzero(ops[340:380, 320:365])) > 30, (
+        "Printed '+' between boxes must be protected"
+    )
+    assert int(np.count_nonzero(ops[340:380, 520:565])) > 30, (
+        "Printed '=' between boxes must be protected"
+    )

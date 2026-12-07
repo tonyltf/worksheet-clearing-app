@@ -31,11 +31,12 @@ def detect_printed_graphic_zones(image_bgr: np.ndarray) -> tuple[np.ndarray, np.
     chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
     scale = max(w, h) / 1000.0
-    k_panel = max(15, int(round(19 * scale)) | 1)
-    k_fill = max(9, int(round(11 * scale)) | 1)
-    k_close_ill = max(21, int(round(27 * scale)) | 1)
-    k_close_pan = max(15, int(round(21 * scale)) | 1)
-    k_dil = max(7, int(round(11 * scale)) | 1)
+    # Cap k_panel so narrow pastel equation banners surrounding white answer boxes survive at 300 DPI
+    k_panel = max(13, min(31, int(round(11 * scale)) | 1))
+    k_fill = max(9, min(25, int(round(11 * scale)) | 1))
+    k_close_ill = max(21, min(45, int(round(27 * scale)) | 1))
+    k_close_pan = max(15, min(35, int(round(21 * scale)) | 1))
+    k_dil = max(7, min(19, int(round(11 * scale)) | 1))
 
     # (A) Large uniform pastel tinted panels (e.g. light-green/blue panels, cyan banners)
     tinted = ((chroma > 6.0) & (l_ch > 145.0)).astype(np.uint8)
@@ -44,7 +45,7 @@ def detect_printed_graphic_zones(image_bgr: np.ndarray) -> tuple[np.ndarray, np.
         cv2.MORPH_OPEN,
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_panel, k_panel)),
     )
-    min_panel_area = int(round(900 * scale * scale))
+    min_panel_area = int(round(750 * scale * scale))
     n_p, lbl_p, stats_p, _ = cv2.connectedComponentsWithStats(panels, connectivity=8)
     clean_panels = np.zeros_like(panels)
     for idx in range(1, n_p):
@@ -82,7 +83,7 @@ def detect_printed_graphic_zones(image_bgr: np.ndarray) -> tuple[np.ndarray, np.
     if np.any(clean_panels):
         # Punch out large pure-white cutouts (white answer boxes inside cyan banners) from panels
         white_cutout = ((l_ch > 232.0) & (chroma < 5.5)).astype(np.uint8)
-        k_box_cut = max(9, int(round(13 * scale)) | 1)
+        k_box_cut = max(9, min(27, int(round(13 * scale)) | 1))
         big_white = cv2.morphologyEx(
             white_cutout,
             cv2.MORPH_OPEN,
@@ -108,14 +109,109 @@ def detect_printed_graphic_zones(image_bgr: np.ndarray) -> tuple[np.ndarray, np.
     return (shape_enclosure * 255).astype(np.uint8), (panel_filled * 255).astype(np.uint8)
 
 
+def _suppress_printed_dotted_dividers(color_response: np.ndarray) -> np.ndarray:
+    """Zero out collinear machine-spaced printed colored dot dividers (vertical or horizontal)."""
+    h, w = color_response.shape[:2]
+    scale = max(w, h) / 1000.0
+    binary = (color_response >= 0.30).astype(np.uint8)
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if num_labels <= 6:
+        return color_response
+
+    max_dot_dim = max(14, int(round(18 * scale)))
+    max_dot_area = max(90, int(round(190 * scale * scale)))
+    min_dot_area = max(4, int(round(5 * scale * scale)))
+
+    # Collect compact circular-ish dot candidates
+    dots: list[tuple[int, float, float, float]] = []
+    for lbl in range(1, num_labels):
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < min_dot_area or area > max_dot_area:
+            continue
+        if bw > max_dot_dim or bh > max_dot_dim:
+            continue
+        aspect = bw / max(1, bh)
+        if not (0.55 <= aspect <= 1.85):
+            continue
+        if area / max(1, bw * bh) < 0.45:
+            continue
+        cx, cy = float(centroids[lbl, 0]), float(centroids[lbl, 1])
+        dots.append((lbl, cx, cy, float(area)))
+
+    if len(dots) < 6:
+        return color_response
+
+    align_tol = max(4.0, 4.0 * scale)
+    max_step = max(48.0, 65.0 * scale)
+    suppress_labels: set[int] = set()
+
+    # Check both vertical columns (constant x) and horizontal rows (constant y)
+    for axis in (0, 1):
+        # axis=0 -> group by x, sort along y; axis=1 -> group by y, sort along x
+        sorted_dots = sorted(dots, key=lambda d: d[1] if axis == 0 else d[2])
+        n = len(sorted_dots)
+        i = 0
+        while i < n:
+            anchor = sorted_dots[i][1] if axis == 0 else sorted_dots[i][2]
+            group = [sorted_dots[i]]
+            j = i + 1
+            while j < n:
+                coord = sorted_dots[j][1] if axis == 0 else sorted_dots[j][2]
+                if abs(coord - anchor) <= align_tol:
+                    group.append(sorted_dots[j])
+                    j += 1
+                else:
+                    break
+            if len(group) >= 6:
+                # Sort along the perpendicular axis and find uniformly spaced runs of >= 6 dots
+                group.sort(key=lambda d: d[2] if axis == 0 else d[1])
+                coords = [d[2] if axis == 0 else d[1] for d in group]
+                run: list[tuple[int, float, float, float]] = [group[0]]
+                runs: list[list[tuple[int, float, float, float]]] = []
+                for k in range(1, len(group)):
+                    if coords[k] - coords[k - 1] <= max_step:
+                        run.append(group[k])
+                    else:
+                        if len(run) >= 6:
+                            runs.append(run)
+                        run = [group[k]]
+                if len(run) >= 6:
+                    runs.append(run)
+
+                for r in runs:
+                    r_coords = np.array([d[2] if axis == 0 else d[1] for d in r], dtype=np.float32)
+                    steps = np.diff(r_coords)
+                    med_step = float(np.median(steps))
+                    if med_step < 3.0:
+                        continue
+                    mad_step = float(np.median(np.abs(steps - med_step)))
+                    areas = np.array([d[3] for d in r], dtype=np.float32)
+                    med_area = float(np.median(areas))
+                    mad_area = float(np.median(np.abs(areas - med_area)))
+                    if mad_step <= 0.35 * med_step and mad_area <= 0.45 * max(1.0, med_area):
+                        for d in r:
+                            suppress_labels.add(d[0])
+            i = j
+
+    if not suppress_labels:
+        return color_response
+
+    cleaned = color_response.copy()
+    mask_sup = np.isin(labels, list(suppress_labels))
+    cleaned[mask_sup] = 0.0
+    return cleaned
+
+
 def _detect_chromatic_pen_strokes(
     tile_bgr: np.ndarray,
     printed_prob: np.ndarray | None = None,
 ) -> np.ndarray:
     """Estimate smooth probability [0, 1] for thin colored pen/grading strokes (red, blue, green).
 
-    Protects solid colored illustrations, pastel panels, and IS-Net printed glyphs so colored
-    diagrams and printed colored headers remain intact per Color-Mode Preservation constraints.
+    Protects solid colored illustrations, pastel panels, printed dotted dividers, and IS-Net
+    printed glyphs while still detecting strong contrasting pen lines crossing colored graphics.
     """
     lab = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     hsv = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
@@ -133,20 +229,24 @@ def _detect_chromatic_pen_strokes(
 
     # Distinguish solid colored diagram fills & pastel panels from thin pen strokes
     solid_ill, pastel_panel = detect_printed_graphic_zones(tile_bgr)
-    if np.any(solid_ill):
-        color_response = color_response * (solid_ill == 0).astype(np.float32)
-    if np.any(pastel_panel):
-        # Allow only strong contrasting pen strokes (e.g. red checkmark over light-green panel)
+    if np.any(solid_ill) or np.any(pastel_panel):
         k_med = 13
         bg_lab = cv2.medianBlur(cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2LAB), k_med).astype(np.float32)
         ab_diff = np.hypot(lab[:, :, 1] - bg_lab[:, :, 1], lab[:, :, 2] - bg_lab[:, :, 2])
-        suppress_panel = (pastel_panel > 127) & (ab_diff < 32.0)
-        color_response[suppress_panel] = 0.0
+        if np.any(solid_ill):
+            # Suppress matching diagram fills; only thin contrasting strokes (e.g. red pen over
+            # yellow shape) survive here and are further validated for outside-stroke continuity.
+            suppress_solid = (solid_ill > 127) & (ab_diff < 34.0)
+            color_response[suppress_solid] = 0.0
+        if np.any(pastel_panel):
+            suppress_panel = (pastel_panel > 127) & (ab_diff < 32.0)
+            color_response[suppress_panel] = 0.0
 
     if printed_prob is not None:
         # Never override colored printed text/arrows/icons that IS-Net classified as printed
         color_response[printed_prob > 0.30] = 0.0
 
+    color_response = _suppress_printed_dotted_dividers(color_response)
     return np.clip(color_response, 0.0, 1.0).astype(np.float32)
 
 
@@ -212,6 +312,7 @@ class OnnxSegmentationBackend(SegmentationBackend):
         shape = self.input_meta.shape
         self.fixed_h = shape[2] if len(shape) == 4 and isinstance(shape[2], int) else None
         self.fixed_w = shape[3] if len(shape) == 4 and isinstance(shape[3], int) else None
+        self.uses_migraphx = "MIGraphXExecutionProvider" in self.session.get_providers()
 
     def predict_tile_with_printed(self, tile_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Predict both handwriting probability [0, 1] and optional printed-text probability [0, 1]."""
@@ -494,8 +595,9 @@ def segment_handwriting_detailed(
         isinstance(active_backend, OnnxSegmentationBackend)
         and active_backend.fixed_h is None
         and tile_size == 512
-        and min(image.shape[:2]) >= 1024
+        and (active_backend.uses_migraphx or min(image.shape[:2]) >= 1024)
     ):
+        # Always keep a single static tile shape on MIGraphX to avoid dynamic-shape recompilation
         effective_tile = 1024
 
     padded, (orig_h, orig_w) = pad_to_min_tile_size(image, tile_size=effective_tile)
@@ -540,21 +642,37 @@ def segment_handwriting_detailed(
 
     # Full-page printed colored graphic & pastel panel protection:
     # Prevents IS-Net from mistaking colored cartoon illustrations (milk cartons, juice boxes,
-    # icons) or pastel shaded graphic panels/banners for colored pen or highlighter marks.
+    # icons) or pastel shaded graphic panels/banners for colored pen or highlighter marks, while
+    # allowing genuine crossing pen strokes (e.g. a red checkmark crossing a colored shape) through.
     solid_ill, pastel_panel = detect_printed_graphic_zones(image)
     if np.any(solid_ill) or np.any(pastel_panel):
         prob_u8 = prob_u8.copy()
-        if np.any(solid_ill):
-            prob_u8[solid_ill > 127] = 0
-        if np.any(pastel_panel):
-            lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
-            l_ch = lab[:, :, 0]
-            scale = max(orig_w, orig_h) / 1000.0
-            k_med = max(11, min(31, int(round(17 * scale)) | 1))
-            bg_lab = cv2.medianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2LAB), k_med).astype(np.float32)
-            local_l_drop = bg_lab[:, :, 0] - l_ch
-            local_ab_diff = np.hypot(lab[:, :, 1] - bg_lab[:, :, 1], lab[:, :, 2] - bg_lab[:, :, 2])
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+        l_ch = lab[:, :, 0]
+        scale = max(orig_w, orig_h) / 1000.0
+        k_med = max(11, min(31, int(round(17 * scale)) | 1))
+        bg_lab = cv2.medianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2LAB), k_med).astype(np.float32)
+        local_l_drop = bg_lab[:, :, 0] - l_ch
+        local_ab_diff = np.hypot(lab[:, :, 1] - bg_lab[:, :, 1], lab[:, :, 2] - bg_lab[:, :, 2])
 
+        if np.any(solid_ill):
+            solid_bool = solid_ill > 127
+            outside_strong = (~solid_bool) & (prob_u8 >= 145)
+            if np.any(outside_strong):
+                # Keep only high-contrast thin strokes inside solid_ill that connect directly to a
+                # strong handwriting/pen stroke outside the illustration (e.g. red checkmark).
+                crossing_cand = (
+                    (solid_bool & (local_ab_diff > 26.0) & (prob_u8 >= 65)) | outside_strong
+                ).astype(np.uint8)
+                _, lbl_x = cv2.connectedComponents(crossing_cand, connectivity=8)
+                seed_x = np.unique(lbl_x[outside_strong])
+                seed_x = seed_x[seed_x > 0]
+                keep_crossing = solid_bool & np.isin(lbl_x, seed_x)
+                prob_u8[solid_bool & (~keep_crossing)] = 0
+            else:
+                prob_u8[solid_bool] = 0
+
+        if np.any(pastel_panel):
             # Inside pastel panels, suppress flat pastel fill and printed panel borders/arrows,
             # while still letting high-contrast thin strokes (e.g. red checkmarks / dark pencil)
             # drawn across a pastel panel pass through.
@@ -571,7 +689,18 @@ def segment_handwriting_detailed(
             panel_border_outline = panel_edge & (local_ab_diff < 36.0) & (local_l_drop < 52.0)
             prob_u8[flat_or_same_hue | panel_border_outline] = 0
             if printed_u8 is not None:
-                prob_u8[panel_bool & (printed_u8 > 55)] = 0
+                prob_u8[panel_bool & (printed_u8 > 115) & (prob_u8 < 175)] = 0
+
+    # Suppress collinear printed colored dotted dividers on the stitched full-page map
+    if np.any(prob_u8 >= 90):
+        lab_full = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+        chroma_full = np.hypot(lab_full[:, :, 1] - 128.0, lab_full[:, :, 2] - 128.0)
+        colored_prob = np.where(chroma_full > 14.0, prob_u8.astype(np.float32) / 255.0, 0.0)
+        cleaned_colored = _suppress_printed_dotted_dividers(colored_prob)
+        removed_dots = (colored_prob >= 0.30) & (cleaned_colored == 0.0)
+        if np.any(removed_dots):
+            prob_u8 = prob_u8.copy()
+            prob_u8[removed_dots] = 0
 
     return prob_u8, printed_u8
 

@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.schemas import DeviceType
@@ -41,6 +41,7 @@ class Settings(BaseSettings):
 
     # Inference & scaling settings
     device: DeviceType = "auto"
+    lama_device: DeviceType | None = None
     tile_size: int = Field(default=512, ge=256, le=2048)
     tile_overlap: int = Field(default=64, ge=16, le=256)
     default_sensitivity: float = Field(default=0.45, ge=0.1, le=0.9)
@@ -48,6 +49,17 @@ class Settings(BaseSettings):
     inpaint_backend: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto"
     page_concurrency: int = Field(default=2, ge=1, le=16)
     ort_intra_op_num_threads: int = Field(default=0, ge=0, le=64)
+
+    @field_validator("lama_device", mode="before")
+    @classmethod
+    def _empty_lama_device_to_none(cls, v: object) -> object:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    def resolve_lama_device(self) -> DeviceType:
+        """Return effective inference device for Stage 4 LaMa ONNX."""
+        return self.lama_device if self.lama_device is not None else self.device
 
     def resolve_ort_threads(self) -> int:
         """Compute balanced ONNX Runtime intra-op CPU threads per session (0 = ORT default)."""

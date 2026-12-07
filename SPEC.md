@@ -28,7 +28,8 @@ worksheet-clearing-app/
 │   └── environment.json         # Repo-scoped cloud setup & auto-started terminals
 ├── scripts/
 │   ├── download_models.py       # Downloads IS-Net & LaMa ONNX weights
-│   └── install_rocm_deps.py     # Installs Python deps in ROCm image preserving GPU ORT
+│   ├── install_rocm_deps.py     # Installs Python deps in ROCm image preserving GPU ORT
+│   └── verify_ort_parity.py     # Verifies GPU EP vs CPU numerical parity on IS-Net & LaMa
 ├── app/
 │   ├── main.py                  # FastAPI entrypoint (lifespan recovery, /health, frontend static mount)
 │   ├── config.py                # Env/.env settings (model paths, device, SQLite path, MIGraphX cache, tile size, PDF DPI)
@@ -46,12 +47,12 @@ worksheet-clearing-app/
 │       ├── s1_dewarp.py         # EXIF orient, 300 DPI PDF rasterization, quad detection & homography
 │       ├── s2_illumination.py   # Shadow & paper-tint normalization (diagram-preserving)
 │       ├── s3_segment.py        # Overlapping tile handwriting segmentation (4-class IS-Net ONNX / PyTorch / Heuristic)
-│       ├── s4_inpaint.py        # Rule protection, hysteresis dilation, region extraction & hybrid LaMa ONNX inpainting
+│       ├── s4_inpaint.py        # Rule/box/circled/operator protection, hysteresis dilation, region extraction & hybrid LaMa ONNX inpainting
 │       ├── s5_postprocess.py    # Background whitening, bw_print, A4 scaling, PNG/multi-page PDF export
 │       └── feedback.py          # Persistent Keep/Erase visual signature learning (SQLite) & cross-page pattern matching
 ├── frontend/                    # React + TypeScript + Vite Web Studio
 ├── models/                      # Pretrained weights (segment_isnet.onnx, lama_fp32.onnx)
-└── tests/                       # Pytest suite (46 unit & integration tests)
+└── tests/                       # Pytest suite (49 unit & integration tests)
 ```
 
 ---

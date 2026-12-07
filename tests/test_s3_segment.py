@@ -158,3 +158,36 @@ def test_printed_graphic_zones_protect_colored_illustrations_and_pastel_panels()
     assert pastel_panel[360, 130] == 0, "White answer box cutout inside cyan banner must stay open"
     assert solid_ill[520, 400] == 0, "Thin red teacher checkmark must NOT be treated as solid artwork"
     assert pastel_panel[520, 400] == 0
+
+
+def test_printed_dotted_dividers_suppressed_and_crossing_pen_over_shape_detected() -> None:
+    import cv2
+
+    from app.pipeline.s3_segment import HeuristicHandwritingBackend, segment_handwriting_detailed
+
+    img = np.full((700, 700, 3), 248, dtype=np.uint8)
+    # 1. Collinear vertical orange printed dotted divider (14 uniform dots)
+    for dy in range(80, 600, 36):
+        cv2.circle(img, (350, dy), 4, (40, 145, 210), -1)
+
+    # 2. Solid yellow geometric shape crossed continuously by a bright red pen stroke
+    cv2.rectangle(img, (460, 200), (600, 460), (45, 170, 210), -1)
+    cv2.line(img, (410, 440), (650, 220), (25, 25, 225), 4)
+
+    prob, _ = segment_handwriting_detailed(
+        img,
+        tile_size=512,
+        overlap=64,
+        threshold=0.45,
+        backend=HeuristicHandwritingBackend(),
+    )
+
+    # Printed vertical dotted divider must be suppressed
+    dot_hits = [int(prob[dy, 350] >= 100) for dy in range(80, 600, 36)]
+    assert sum(dot_hits) == 0, f"Printed orange dotted divider should be suppressed, hits={dot_hits}"
+
+    # Solid yellow prism interior away from the red stroke must stay protected
+    assert int(prob[240, 500]) == 0, "Unmarked yellow illustration fill must remain protected"
+
+    # Bright red pen line crossing straight across the yellow prism must still be detected
+    assert int(prob[330, 530]) >= 100, "Red pen line crossing colored prism should be detected"

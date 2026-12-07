@@ -87,8 +87,9 @@ def resolve_ort_providers(
 def _build_provider_specs(
     providers: list[str],
     migraphx_cache_dir: str | Path | None = None,
+    model_path: str | Path | None = None,
 ) -> list[str | tuple[str, dict[str, str]]]:
-    """Attach optional provider options (such as persistent MIGraphX .mxr cache directory)."""
+    """Attach optional provider options (such as isolated per-model MIGraphX .mxr cache & FP32)."""
     cache_raw = (
         str(migraphx_cache_dir)
         if migraphx_cache_dir is not None
@@ -96,14 +97,19 @@ def _build_provider_specs(
     )
     specs: list[str | tuple[str, dict[str, str]]] = []
     for ep in providers:
-        if ep == "MIGraphXExecutionProvider" and cache_raw:
-            cache_path = Path(cache_raw)
-            try:
-                cache_path.mkdir(parents=True, exist_ok=True)
-                specs.append((ep, {"migraphx_model_cache_dir": str(cache_path)}))
-                continue
-            except OSError as exc:
-                logger.warning("Could not create MIGraphX cache dir %s: %s", cache_path, exc)
+        if ep == "MIGraphXExecutionProvider":
+            opts: dict[str, str] = {"migraphx_fp16_enable": "0"}
+            if cache_raw:
+                cache_path = Path(cache_raw)
+                if model_path is not None:
+                    cache_path = cache_path / Path(model_path).stem
+                try:
+                    cache_path.mkdir(parents=True, exist_ok=True)
+                    opts["migraphx_model_cache_dir"] = str(cache_path)
+                except OSError as exc:
+                    logger.warning("Could not create MIGraphX cache dir %s: %s", cache_path, exc)
+            specs.append((ep, opts))
+            continue
         specs.append(ep)
     return specs
 
@@ -127,7 +133,7 @@ def create_ort_session(
     import onnxruntime as ort
 
     providers = resolve_ort_providers(device=device)
-    provider_specs = _build_provider_specs(providers)
+    provider_specs = _build_provider_specs(providers, model_path=model_path)
     sess_opts = ort.SessionOptions()
     sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 

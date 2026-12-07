@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Literal
@@ -17,70 +18,82 @@ from app.pipeline.s3_segment import (
 )
 
 
-def detect_printed_rules(image_bgr: np.ndarray) -> np.ndarray:
-    """Detect straight neutral-black horizontal/vertical printed rules AND answer boxes ``[ ]``.
+def detect_printed_rules_detailed(
+    image_bgr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int, int, int]]]:
+    """Detect straight printed rules and rectangular fill-in-the-blank answer boxes ``[ ]``.
 
-    Protects answer underlines, fill-in-the-blank rectangular boxes, section dividers, and table
-    grids from being mistakenly erased during handwriting segmentation and hysteresis, without
-    protecting standalone handwritten strokes like ``1`` or ``7``.
+    Uses skew-tolerant directional openings (handling +/-2 deg camera/scanner tilt on thin 1-2px
+    lines) plus 4-wall rectangular box contour verification so answer-box perimeters are
+    completely protected while keeping their interiors open for handwriting erasure.
+
+    Returns:
+        Tuple ``(long_rules_u8, box_borders_u8, box_bboxes)`` where masks are 2D uint8 (0/255)
+        and ``box_bboxes`` lists ``(x, y, w, h)`` for each verified rectangular answer box.
     """
     h, w = image_bgr.shape[:2]
+    min_dim = min(h, w)
     lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     l_ch = lab[:, :, 0]
     chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
-    # Neutral dark/gray ink (covers both crisp black underlines and light-gray answer box frames)
-    neutral_dark = ((l_ch < 195.0) & (chroma < 14.0)).astype(np.uint8)
+    # Neutral dark/gray ink (covers crisp black underlines and light-gray thin answer-box borders)
+    neutral_dark = ((l_ch < 210.0) & (chroma < 15.0)).astype(np.uint8)
+
+    # Skew-tolerant 1px perpendicular tolerance so +/-2 deg tilted 1px lines stay unbroken
+    h_tol = cv2.dilate(neutral_dark, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
+    v_tol = cv2.dilate(neutral_dark, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1)
 
     # 1. Long rules (underlines, table borders, section dividers)
     h_len = max(35, int(round(w * 0.042)))
     v_len = max(45, int(round(h * 0.048)))
 
     h_lines = cv2.morphologyEx(
-        neutral_dark,
+        h_tol,
         cv2.MORPH_OPEN,
         cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1)),
     )
     v_lines = cv2.morphologyEx(
-        neutral_dark,
+        v_tol,
         cv2.MORPH_OPEN,
         cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len)),
     )
-    # Exclude thick dark bars (> 9px thick) so printed rules are strictly thin lines
     thick_h = cv2.morphologyEx(
-        neutral_dark,
+        h_tol,
         cv2.MORPH_OPEN,
-        cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 9)),
+        cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 11)),
     )
     thick_v = cv2.morphologyEx(
-        neutral_dark,
+        v_tol,
         cv2.MORPH_OPEN,
-        cv2.getStructuringElement(cv2.MORPH_RECT, (9, v_len)),
+        cv2.getStructuringElement(cv2.MORPH_RECT, (11, v_len)),
     )
-    long_rules = cv2.bitwise_or(cv2.subtract(h_lines, thick_h), cv2.subtract(v_lines, thick_v))
+    long_h = cv2.bitwise_and(cv2.subtract(h_lines, thick_h), neutral_dark)
+    long_v = cv2.bitwise_and(cv2.subtract(v_lines, thick_v), neutral_dark)
+    long_rules = cv2.bitwise_or(long_h, long_v)
 
     # 2. Small rectangular fill-in-the-blank answer boxes [  ]:
-    # Detect shorter straight H/V thin segments and keep ONLY segments that meet at 90-degree corners.
-    box_h_len = min(max(16, int(round(min(w, h) * 0.045))), max(16, int(round(w * 0.024))))
-    box_v_len = min(max(14, int(round(min(w, h) * 0.035))), max(14, int(round(h * 0.016))))
+    box_h_len = max(14, min(int(round(min_dim * 0.032)), int(round(w * 0.020))))
+    box_v_len = max(12, min(int(round(min_dim * 0.028)), int(round(h * 0.015))))
 
     bh = cv2.morphologyEx(
-        neutral_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (box_h_len, 1))
+        h_tol, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (box_h_len, 1))
     )
     bv = cv2.morphologyEx(
-        neutral_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, box_v_len))
+        v_tol, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, box_v_len))
     )
     t_bh = cv2.morphologyEx(
-        neutral_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (box_h_len, 7))
+        h_tol, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (box_h_len, 9))
     )
     t_bv = cv2.morphologyEx(
-        neutral_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (7, box_v_len))
+        v_tol, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, box_v_len))
     )
-    thin_bh = cv2.subtract(bh, t_bh)
-    thin_bv = cv2.subtract(bv, t_bv)
+    thin_bh = cv2.bitwise_and(cv2.subtract(bh, t_bh), neutral_dark)
+    thin_bv = cv2.bitwise_and(cv2.subtract(bv, t_bv), neutral_dark)
 
-    k5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    corners = (cv2.dilate(thin_bh, k5) > 0) & (cv2.dilate(thin_bv, k5) > 0)
+    # 2a. Corner-connected thin H/V box edges
+    k7 = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    corners = (cv2.dilate(thin_bh, k7) > 0) & (cv2.dilate(thin_bv, k7) > 0)
 
     box_edges = np.zeros_like(neutral_dark)
     if np.any(corners):
@@ -92,8 +105,264 @@ def detect_printed_rules(image_bgr: np.ndarray) -> np.ndarray:
                 if hit_lbls.size > 0:
                     box_edges[np.isin(lbl_c, hit_lbls)] = 1
 
-    rules = cv2.bitwise_or(long_rules, box_edges)
-    return (rules > 0).astype(np.uint8) * 255
+    # 2b. Full 4-wall rectangular answer-box verification: recovers any wall slightly clipped
+    # by handwriting touching the border while leaving the box interior strictly unprotected.
+    box_bboxes: list[tuple[int, int, int, int]] = []
+    hv_union = cv2.bitwise_or(thin_bh, thin_bv)
+    if np.any(hv_union):
+        closed_hv = cv2.morphologyEx(
+            hv_union,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)),
+        )
+        contours, _ = cv2.findContours(closed_hv, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        min_bw = max(18, int(round(min_dim * 0.022)))
+        min_bh = max(16, int(round(min_dim * 0.020)))
+        max_bw = int(round(w * 0.35))
+        max_bh = int(round(h * 0.25))
+
+        seen_boxes: list[tuple[int, int, int, int]] = []
+        for cnt in contours:
+            x, y, bw, bh_box = cv2.boundingRect(cnt)
+            if bw < min_bw or bh_box < min_bh or bw > max_bw or bh_box > max_bh:
+                continue
+            aspect = bw / max(1, bh_box)
+            if not (0.45 <= aspect <= 4.5):
+                continue
+
+            # Deduplicate nested inner/outer contours of the same rectangle
+            if any(
+                abs(x - sx) <= 6 and abs(y - sy) <= 6 and abs(bw - sbw) <= 10 and abs(bh_box - sbh) <= 10
+                for sx, sy, sbw, sbh in seen_boxes
+            ):
+                continue
+
+            band = max(3, min(7, int(round(min(bw, bh_box) * 0.09))))
+            roi_dark = neutral_dark[y : y + bh_box, x : x + bw]
+
+            top_cov = float(np.mean(np.any(roi_dark[:band, :] > 0, axis=0)))
+            bot_cov = float(np.mean(np.any(roi_dark[bh_box - band :, :] > 0, axis=0)))
+            left_cov = float(np.mean(np.any(roi_dark[:, :band] > 0, axis=1)))
+            right_cov = float(np.mean(np.any(roi_dark[:, bw - band :] > 0, axis=1)))
+            covs = sorted([top_cov, bot_cov, left_cov, right_cov])
+
+            # Require strong straight border evidence on all 4 sides (allows minor gap on 1 wall)
+            if not (covs[0] >= 0.45 and covs[1] >= 0.65 and covs[2] >= 0.72):
+                continue
+
+            # Reject solid dark blocks: box interior must be predominantly bright paper
+            inset_x = max(band + 1, int(round(bw * 0.16)))
+            inset_y = max(band + 1, int(round(bh_box * 0.16)))
+            if bw > 2 * inset_x + 2 and bh_box > 2 * inset_y + 2:
+                interior_l = l_ch[y + inset_y : y + bh_box - inset_y, x + inset_x : x + bw - inset_x]
+                if float(np.percentile(interior_l, 50)) < 175.0:
+                    continue
+
+            seen_boxes.append((x, y, bw, bh_box))
+            box_bboxes.append((x, y, bw, bh_box))
+
+            # Protect ONLY the thin 4-sided perimeter ring of neutral ink (never interior handwriting)
+            ring_t = max(3, min(6, int(round(min(bw, bh_box) * 0.07))))
+            perim_mask = np.zeros((bh_box, bw), dtype=np.uint8)
+            perim_mask[:ring_t, :] = 1
+            perim_mask[bh_box - ring_t :, :] = 1
+            perim_mask[:, :ring_t] = 1
+            perim_mask[:, bw - ring_t :] = 1
+            box_edges[y : y + bh_box, x : x + bw] |= perim_mask & roi_dark
+
+    return (
+        (long_rules > 0).astype(np.uint8) * 255,
+        (box_edges > 0).astype(np.uint8) * 255,
+        box_bboxes,
+    )
+
+
+def detect_printed_rules(image_bgr: np.ndarray) -> np.ndarray:
+    """Detect straight neutral-black horizontal/vertical printed rules AND answer boxes ``[ ]``."""
+    long_rules, box_borders, _ = detect_printed_rules_detailed(image_bgr)
+    return cv2.bitwise_or(long_rules, box_borders)
+
+
+def detect_printed_circled_numbers(image_bgr: np.ndarray) -> np.ndarray:
+    """Detect small neutral-black printed circled question numerals (e.g. ``① ② ③ ④ ⑤``).
+
+    Uses ``cv2.RETR_TREE`` contour hierarchy to match only geometrically crisp, small circular
+    rings enclosing a centered printed glyph, avoiding hand-drawn answer circles and standalone
+    handwritten ``0``/``O`` characters.
+    """
+    h, w = image_bgr.shape[:2]
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    l_ch = lab[:, :, 0]
+    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+
+    neutral_dark = ((l_ch < 192.0) & (chroma < 14.0)).astype(np.uint8) * 255
+    # Seal 1px anti-aliasing breaks on tiny printed circles without filling their interior hole
+    closed = cv2.morphologyEx(
+        neutral_dark,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+    )
+
+    contours, hierarchy = cv2.findContours(closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    circled_mask = np.zeros((h, w), dtype=np.uint8)
+    if hierarchy is None or len(contours) == 0:
+        return circled_mask
+
+    hier = hierarchy[0]
+    min_d = max(12, int(round(w * 0.011)))
+    max_d = max(34, min(115, int(round(w * 0.048))))
+
+    for idx, cnt in enumerate(contours):
+        first_child = int(hier[idx][2])
+        if first_child < 0:
+            continue
+
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if bw < min_d or bw > max_d or bh < min_d or bh > max_d:
+            continue
+        aspect = bw / max(1, bh)
+        if not (0.80 <= aspect <= 1.25):
+            continue
+
+        outer_area = float(cv2.contourArea(cnt))
+        outer_perim = float(cv2.arcLength(cnt, True))
+        if outer_area < 80.0 or outer_perim <= 0.0:
+            continue
+        circularity = (4.0 * math.pi * outer_area) / (outer_perim * outer_perim)
+        fill_ratio = outer_area / max(1.0, float(bw * bh))
+        if circularity < 0.72 or fill_ratio < 0.56:
+            continue
+
+        # Find the largest circular inner hole child contour and verify it encloses a digit
+        best_hole_idx = -1
+        best_hole_area = 0.0
+        child = first_child
+        while child >= 0:
+            c_area = float(cv2.contourArea(contours[child]))
+            if c_area > best_hole_area:
+                best_hole_area = c_area
+                best_hole_idx = child
+            child = int(hier[child][0])
+
+        if best_hole_idx < 0 or best_hole_area < 0.28 * outer_area:
+            continue
+
+        hole_perim = float(cv2.arcLength(contours[best_hole_idx], True))
+        if hole_perim <= 0.0:
+            continue
+        hole_circ = (4.0 * math.pi * best_hole_area) / (hole_perim * hole_perim)
+        if hole_circ < 0.64:
+            continue
+
+        # Must contain at least one inner glyph (grandchild contour) inside the circular hole
+        grandchild = int(hier[best_hole_idx][2])
+        if grandchild < 0:
+            continue
+        inner_glyph_area = 0.0
+        while grandchild >= 0:
+            inner_glyph_area += float(cv2.contourArea(contours[grandchild]))
+            grandchild = int(hier[grandchild][0])
+        if not (0.025 * best_hole_area <= inner_glyph_area <= 0.72 * best_hole_area):
+            continue
+
+        # Verify neutral printed ink (reject colored teacher circles)
+        roi_dark = neutral_dark[y : y + bh, x : x + bw] > 0
+        if not np.any(roi_dark):
+            continue
+        if float(np.median(chroma[y : y + bh, x : x + bw][roi_dark])) >= 13.0:
+            continue
+
+        cv2.drawContours(circled_mask, [cnt], -1, 255, thickness=cv2.FILLED)
+
+    if np.any(circled_mask):
+        circled_mask = cv2.dilate(
+            circled_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+            iterations=1,
+        )
+    return circled_mask
+
+
+def detect_printed_math_operators(
+    image_bgr: np.ndarray,
+    box_bboxes: list[tuple[int, int, int, int]],
+) -> np.ndarray:
+    """Protect crisp neutral-black printed math operators (``+``, ``-``, ``=``, ``×``, ``÷``)
+    situated in the horizontal gaps directly between/adjacent to detected answer boxes."""
+    h, w = image_bgr.shape[:2]
+    ops_mask = np.zeros((h, w), dtype=np.uint8)
+    if not box_bboxes:
+        return ops_mask
+
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    l_ch = lab[:, :, 0]
+    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+
+    # Crisp dark printed black ink only (excludes lighter graphite pencil and colored pen)
+    crisp_black = ((l_ch < 155.0) & (chroma < 12.0)).astype(np.uint8)
+    # Exclude the interior & perimeter of boxes themselves
+    box_excl = np.zeros((h, w), dtype=np.uint8)
+    for bx, by, bw, bh in box_bboxes:
+        box_excl[max(0, by - 2) : min(h, by + bh + 2), max(0, bx - 2) : min(w, bx + bw + 2)] = 1
+    crisp_outside_boxes = crisp_black & (1 - box_excl)
+
+    # Build horizontal operator search bands right beside every detected answer box
+    gap_zones = np.zeros((h, w), dtype=np.uint8)
+    for bx, by, bw, bh in box_bboxes:
+        reach = max(24, int(round(bw * 0.90)))
+        y1 = max(0, by + int(round(bh * 0.08)))
+        y2 = min(h, by + bh - int(round(bh * 0.08)))
+        gap_zones[y1:y2, max(0, bx - reach) : max(0, bx - 2)] = 1
+        gap_zones[y1:y2, min(w, bx + bw + 2) : min(w, bx + bw + reach)] = 1
+
+    cand_ink = crisp_outside_boxes & gap_zones
+    if not np.any(cand_ink):
+        return ops_mask
+
+    # Group twin bars of '=' / '÷' vertically before component filtering
+    max_bh = max(bh for _, _, _, bh in box_bboxes)
+    v_join = max(3, min(11, int(round(max_bh * 0.16)) | 1))
+    grouped = cv2.morphologyEx(
+        cand_ink,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (3, v_join)),
+    )
+    n_lbl, lbl_map, stats, _ = cv2.connectedComponentsWithStats(grouped, connectivity=8)
+
+    for lbl in range(1, n_lbl):
+        ox = int(stats[lbl, cv2.CC_STAT_LEFT])
+        oy = int(stats[lbl, cv2.CC_STAT_TOP])
+        ow = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        oh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        ocx = ox + ow * 0.5
+        ocy = oy + oh * 0.5
+
+        # Match against the nearest aligned answer box to validate compact operator scale
+        aligned_bh: int | None = None
+        for bx, by, bw, bh in box_bboxes:
+            if by <= ocy <= by + bh:
+                reach = max(24, int(round(bw * 0.90)))
+                if (bx - reach <= ocx <= bx) or (bx + bw <= ocx <= bx + bw + reach):
+                    aligned_bh = bh
+                    break
+        if aligned_bh is None:
+            continue
+
+        if ow < 5 or oh < 3:
+            continue
+        if ow > aligned_bh * 0.85 or oh > aligned_bh * 0.80:
+            continue
+        # Ensure the ink doesn't continue into a larger stroke outside the gap zone
+        comp = lbl_map == lbl
+        ops_mask[comp & (cand_ink > 0)] = 255
+
+    if np.any(ops_mask):
+        ops_mask = cv2.dilate(
+            ops_mask,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+            iterations=1,
+        )
+    return ops_mask
 
 
 def refine_mask(
@@ -105,12 +374,13 @@ def refine_mask(
     image_bgr: np.ndarray | None = None,
     printed_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Threshold Stage 3 probability map with printed-rule/box protection, hysteresis, and dilation.
+    """Threshold Stage 3 probability map with printed-box/rule/text protection, hysteresis, and dilation.
 
-    1. Guards straight printed underlines/answer-boxes and IS-Net confident printed text BEFORE
-       hysteresis so hysteresis never walks into printed numbers, operators, or box outlines.
+    1. Guards rectangular answer-box perimeters, straight printed underlines, printed circled
+       question numbers (``①–⑳``), printed math operators (``+``, ``=``), and IS-Net confident
+       printed text BEFORE hysteresis so boxes and printed symbols never fuse with handwriting.
     2. Uses dual-threshold hysteresis + tight ink-aware halo completion so detected handwriting
-       strokes are cleanly enclosed without eating nearby printed glyphs.
+       strokes are cleanly enclosed without eating box walls or adjacent printed glyphs.
     """
     if prob_mask.dtype != np.uint8:
         raise ValueError(f"Expected uint8 probability mask, got {prob_mask.dtype}")
@@ -124,35 +394,50 @@ def refine_mask(
     h, w = prob_mask.shape
     prob_work = prob_mask.copy()
 
+    protected_long: np.ndarray | None = None
+    protected_strict: np.ndarray | None = None
     protected_rules: np.ndarray | None = None
     confident_printed: np.ndarray | None = None
     l_ch: np.ndarray | None = None
-
-    if printed_mask is not None:
-        # Protect any glyph where IS-Net says printed >= 0.45 and printed > handwriting
-        confident_printed = (printed_mask >= 115) & (printed_mask > prob_mask)
-        prob_work[confident_printed] = 0
+    chroma: np.ndarray | None = None
 
     if image_bgr is not None:
         lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
         l_ch = lab[:, :, 0]
         chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
-        rules_raw = detect_printed_rules(image_bgr)
-        rules_guard = (
-            cv2.dilate(
-                rules_raw,
-                cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
-                iterations=1,
+    if printed_mask is not None:
+        # Protect glyphs where IS-Net says printed >= 0.45 and printed > handwriting
+        confident_printed = (printed_mask >= 115) & (printed_mask > prob_mask)
+        if l_ch is not None and chroma is not None:
+            # On crisp neutral dark-black printed ink (never light pencil or colored pen),
+            # also protect borderline IS-Net printed glyphs so printed text & symbols stay crisp.
+            crisp_black_ink = (l_ch < 125.0) & (chroma < 12.0)
+            confident_printed = confident_printed | (
+                crisp_black_ink & (printed_mask >= 85) & (printed_mask >= (prob_mask * 0.80))
             )
-            > 0
-        )
+        prob_work[confident_printed] = 0
+
+    if image_bgr is not None and l_ch is not None and chroma is not None:
+        long_rules_u8, box_borders_u8, box_bboxes = detect_printed_rules_detailed(image_bgr)
+        circled_u8 = detect_printed_circled_numbers(image_bgr)
+        ops_u8 = detect_printed_math_operators(image_bgr, box_bboxes)
+
+        k3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        long_guard = cv2.dilate(long_rules_u8, k3, iterations=1) > 0
+        box_guard = cv2.dilate(box_borders_u8, k3, iterations=1) > 0
+
         colored_crossing = (chroma > 16.0) & (l_ch < 230.0)
         strong_hw_only = prob_mask > 225
         if printed_mask is not None:
             strong_hw_only = strong_hw_only & (printed_mask < 26)
 
-        protected_rules = rules_guard & (~colored_crossing) & (~strong_hw_only)
+        # Answer-box walls, circled question numbers, and math operators between boxes are
+        # strictly protected against neutral-ink IS-Net false positives (pierced ONLY by
+        # genuine colored pen crossings like red teacher checkmarks).
+        protected_strict = (box_guard | (circled_u8 > 0) | (ops_u8 > 0)) & (~colored_crossing)
+        protected_long = long_guard & (~colored_crossing) & (~strong_hw_only)
+        protected_rules = protected_strict | protected_long
         prob_work[protected_rules] = 0
 
     high_cutoff = int(round(threshold * 255.0))
@@ -194,7 +479,7 @@ def refine_mask(
         return np.ascontiguousarray(binary, dtype=np.uint8)
 
     # Tight ink-aware stroke halo completion on large pages: absorb immediately adjacent
-    # stroke fringe pixels within 2px while staying strictly out of printed rules & glyphs.
+    # stroke fringe pixels within 2px while staying strictly out of printed rules, boxes & glyphs.
     grown = binary
     if l_ch is not None and dilation_iterations > 0 and max(h, w) >= 900:
         any_ink = l_ch < 210.0
@@ -226,8 +511,13 @@ def refine_mask(
     if confident_printed is not None:
         dilated[confident_printed] = 0
 
-    if protected_rules is not None:
-        # Allow dilation across a printed rule/box ONLY right where strong handwriting crosses it
+    if protected_strict is not None:
+        # Keep answer-box walls, circled question numbers, and printed operators strictly
+        # separated from dilated interior handwriting so boxes are never erased or fused.
+        dilated[protected_strict] = 0
+
+    if protected_long is not None:
+        # Allow dilation across a long underline ONLY right where strong handwriting crosses it
         rule_cross = (
             cv2.dilate(
                 binary,
@@ -236,7 +526,7 @@ def refine_mask(
             )
             > 0
         )
-        dilated[protected_rules & (~rule_cross)] = 0
+        dilated[protected_long & (~rule_cross)] = 0
 
     return np.ascontiguousarray(dilated, dtype=np.uint8)
 

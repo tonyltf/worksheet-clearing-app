@@ -71,12 +71,26 @@ def test_resolve_providers_falls_back_cleanly_when_gpu_ep_missing() -> None:
 
 def test_migraphx_cache_dir_provider_options(tmp_path: Path) -> None:
     providers = ["MIGraphXExecutionProvider", "CPUExecutionProvider"]
-    assert _build_provider_specs(providers, migraphx_cache_dir="") == providers
+    assert _build_provider_specs(providers, migraphx_cache_dir="") == [
+        ("MIGraphXExecutionProvider", {"migraphx_fp16_enable": "0"}),
+        "CPUExecutionProvider",
+    ]
 
     cache_dir = tmp_path / ".migraphx_cache"
-    specs = _build_provider_specs(providers, migraphx_cache_dir=cache_dir)
-    assert cache_dir.is_dir()
+    specs = _build_provider_specs(
+        providers,
+        migraphx_cache_dir=cache_dir,
+        model_path=Path("models/segment_isnet.onnx"),
+    )
+    expected_subdir = cache_dir / "segment_isnet"
+    assert expected_subdir.is_dir()
     assert specs == [
-        ("MIGraphXExecutionProvider", {"migraphx_model_cache_dir": str(cache_dir)}),
+        (
+            "MIGraphXExecutionProvider",
+            {
+                "migraphx_fp16_enable": "0",
+                "migraphx_model_cache_dir": str(expected_subdir),
+            },
+        ),
         "CPUExecutionProvider",
     ]

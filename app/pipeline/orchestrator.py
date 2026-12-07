@@ -74,7 +74,7 @@ class WorksheetPipeline:
             self._inpaint_backend = load_inpainting_backend(
                 model_path=self.settings.resolve_lama_model(),
                 backend_preference=self.settings.inpaint_backend,
-                device=self.settings.device,
+                device=self.settings.resolve_lama_device(),
                 intra_op_num_threads=self.settings.resolve_ort_threads(),
             )
         return self._inpaint_backend

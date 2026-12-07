@@ -30,6 +30,7 @@ services:
         ROCM_BASE_IMAGE: ${ROCM_BASE_IMAGE:-docker.io/rocm/onnxruntime:rocm7.2.2_ub24.04_ort1.23_torch2.10.0}
     environment:
       DEVICE: ${DEVICE:-rocm}
+      LAMA_DEVICE: ${LAMA_DEVICE:-}
       MIGRAPHX_CACHE_DIR: /data/storage/.migraphx_cache
       HSA_OVERRIDE_GFX_VERSION: ${HSA_OVERRIDE_GFX_VERSION:-}
       ROCR_VISIBLE_DEVICES: ${ROCR_VISIBLE_DEVICES:-}
@@ -52,6 +53,7 @@ services:
         ROCM_BASE_IMAGE: ${ROCM_BASE_IMAGE:-docker.io/rocm/onnxruntime:rocm7.2.2_ub24.04_ort1.23_torch2.10.0}
     environment:
       DEVICE: ${DEVICE:-rocm}
+      LAMA_DEVICE: ${LAMA_DEVICE:-}
       MIGRAPHX_CACHE_DIR: /data/storage/.migraphx_cache
       HSA_OVERRIDE_GFX_VERSION: ${HSA_OVERRIDE_GFX_VERSION:-}
       ROCR_VISIBLE_DEVICES: ${ROCR_VISIBLE_DEVICES:-}
