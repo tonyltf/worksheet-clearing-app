@@ -142,7 +142,9 @@ def process_single_page(
 
     # Apply learned Keep/Erase profile automatically if enabled and populated
     if record.use_learned_profile and regions:
-        profile_store = FeedbackProfileStore(settings.storage_dir)
+        profile_store = FeedbackProfileStore(
+            settings.storage_dir, db_path=settings.resolve_database_path()
+        )
         descriptors = extract_region_features(
             page_result.normalized_bgr,
             page_result.prob_mask,
@@ -284,7 +286,9 @@ def reprocess_single_page(
                 regions,
                 printed_mask=printed_mask,
             )
-            FeedbackProfileStore(settings.storage_dir).record_page_feedback(
+            FeedbackProfileStore(
+                settings.storage_dir, db_path=settings.resolve_database_path()
+            ).record_page_feedback(
                 job_id=job_id,
                 page=page_index,
                 descriptors=descriptors,
@@ -638,7 +642,7 @@ def propagate_keep_pattern(
     merged_keep[source_page] = sorted(src_keep_set)
     record.keep_regions = merged_keep
 
-    profile_store = FeedbackProfileStore(cfg.storage_dir)
+    profile_store = FeedbackProfileStore(cfg.storage_dir, db_path=cfg.resolve_database_path())
     if 0 < len(src_keep_set) < len(source_res.regions):
         feedback_stats = profile_store.record_page_feedback(
             job_id=job_id,
@@ -807,27 +811,14 @@ def _handle_redis_page_task(
     total_pages = max(1, len(record.input_files))
 
     def _on_redis_progress(stage_name: str, stage_pct: int) -> None:
-        current = storage.get_job(job_id)
-        if current is None or current.status in ("completed", "failed") or current.stage == "cancelled":
-            return
         done_raw = client.get(done_key)
         done_so_far = int(done_raw) if done_raw is not None else 0
         expected_raw_inner = client.get(expected_key)
         expected_inner = int(expected_raw_inner) if expected_raw_inner is not None else total_pages
         base_pct = int((done_so_far / max(1, expected_inner)) * 90)
         span_pct = max(1, int(90 / max(1, expected_inner)))
-        next_progress = min(
-            96, max(current.progress, 4 + base_pct + int(span_pct * (stage_pct / 100.0)))
-        )
-        if (
-            current.status != "processing"
-            or current.stage != stage_name
-            or next_progress != current.progress
-        ):
-            current.status = "processing"
-            current.stage = stage_name
-            current.progress = next_progress
-            storage.save_job(current)
+        next_progress = min(96, 4 + base_pct + int(span_pct * (stage_pct / 100.0)))
+        storage.update_progress_if_active(job_id, stage_name, next_progress)
 
     try:
         if kind == "page_reprocess":
@@ -891,12 +882,8 @@ def _handle_redis_page_task(
             storage.save_job(latest)
             client.delete(pages_key, done_key, expected_key)
         else:
-            latest = storage.get_job(job_id)
-            if latest is not None and latest.status not in ("completed", "failed"):
-                latest.status = "processing"
-                latest.stage = "inpainting"
-                latest.progress = min(96, 10 + int((done_count / max(1, expected_count)) * 85))
-                storage.save_job(latest)
+            next_pct = min(96, 10 + int((done_count / max(1, expected_count)) * 85))
+            storage.update_progress_if_active(job_id, "inpainting", next_pct)
     except Exception as exc:
         logger.exception("Failed %s for job %s page %s", kind, job_id, page_index)
         latest = storage.get_job(job_id) or record
@@ -920,9 +907,7 @@ def recover_interrupted_jobs(settings: Settings | None = None) -> int:
             redis_client = None
 
     recovered = 0
-    for rec in storage.list_jobs(limit=500):
-        if rec.status not in ("queued", "processing"):
-            continue
+    for rec in storage.list_active_jobs():
         if cfg.queue_mode == "redis" and redis_client is not None:
             _, _, expected_key = _fanin_keys(rec.job_id)
             try:

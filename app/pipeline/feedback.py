@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import json
 import math
-import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from app.db import connect_db, ensure_database
 from app.schemas import DetectedRegion
 
 # Feature weights emphasizing ink color, IS-Net printed vs. handwriting probability,
@@ -43,8 +43,6 @@ FEATURE_WEIGHTS = np.array(
 
 MAX_KEEP_SAMPLES = 300
 MAX_ERASE_SAMPLES = 600
-
-_PROFILE_LOCK = threading.Lock()
 
 
 def extract_region_features(
@@ -235,50 +233,81 @@ def predict_auto_keep_regions(
 
 
 class FeedbackProfileStore:
-    """Thread-safe disk store for learned KEEP / ERASE region preferences."""
+    """Process- and thread-safe SQLite store for learned KEEP / ERASE region preferences."""
 
-    def __init__(self, storage_dir: Path) -> None:
-        self.path = storage_dir / "feedback_profile.json"
+    def __init__(self, storage_dir: Path, db_path: Path | None = None) -> None:
+        self.storage_dir = storage_dir
+        self.db_path = ensure_database(
+            db_path or (storage_dir / "clearsheet.db"),
+            storage_dir=storage_dir,
+        )
 
     def load(self) -> dict[str, object]:
-        with _PROFILE_LOCK:
-            return self._load_unlocked()
+        with connect_db(self.db_path, storage_dir=self.storage_dir) as conn:
+            rows = conn.execute(
+                """
+                SELECT label, job_id, page, cx, cy, features_json, created_at
+                FROM feedback_samples
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            meta_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'feedback_updated_at'"
+            ).fetchone()
 
-    def _load_unlocked(self) -> dict[str, object]:
-        if not self.path.exists():
-            return {"keep_samples": [], "erase_samples": [], "updated_at": ""}
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("Invalid profile format")
-            return {
-                "keep_samples": list(data.get("keep_samples", [])),
-                "erase_samples": list(data.get("erase_samples", [])),
-                "updated_at": str(data.get("updated_at", "")),
+        keep_samples: list[dict[str, object]] = []
+        erase_samples: list[dict[str, object]] = []
+        for row in rows:
+            try:
+                feats = json.loads(row["features_json"])
+            except Exception:
+                continue
+            entry: dict[str, object] = {
+                "features": feats,
+                "cx": float(row["cx"]),
+                "cy": float(row["cy"]),
+                "job_id": str(row["job_id"]),
+                "page": int(row["page"]),
+                "timestamp": str(row["created_at"]),
             }
-        except Exception:
-            return {"keep_samples": [], "erase_samples": [], "updated_at": ""}
+            if row["label"] == "keep":
+                keep_samples.append(entry)
+            else:
+                erase_samples.append(entry)
 
-    def _save_unlocked(self, data: dict[str, object]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        return {
+            "keep_samples": keep_samples,
+            "erase_samples": erase_samples,
+            "updated_at": str(meta_row["value"]) if meta_row is not None else "",
+        }
 
     def stats(self) -> dict[str, object]:
-        data = self.load()
+        with connect_db(self.db_path, storage_dir=self.storage_dir) as conn:
+            rows = conn.execute(
+                "SELECT label, COUNT(*) AS cnt FROM feedback_samples GROUP BY label"
+            ).fetchall()
+            meta_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'feedback_updated_at'"
+            ).fetchone()
+
+        counts = {str(r["label"]): int(r["cnt"]) for r in rows}
         return {
-            "keep_count": len(data["keep_samples"]),
-            "erase_count": len(data["erase_samples"]),
-            "updated_at": data["updated_at"],
+            "keep_count": counts.get("keep", 0),
+            "erase_count": counts.get("erase", 0),
+            "updated_at": str(meta_row["value"]) if meta_row is not None else "",
         }
 
     def clear(self) -> dict[str, object]:
-        with _PROFILE_LOCK:
-            empty = {"keep_samples": [], "erase_samples": [], "updated_at": ""}
-            if self.path.exists():
-                self.path.unlink()
-            return {"keep_count": 0, "erase_count": 0, "updated_at": empty["updated_at"]}
+        with connect_db(self.db_path, storage_dir=self.storage_dir) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute("DELETE FROM feedback_samples;")
+                conn.execute("DELETE FROM meta WHERE key = 'feedback_updated_at';")
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        return {"keep_count": 0, "erase_count": 0, "updated_at": ""}
 
     def record_page_feedback(
         self,
@@ -287,49 +316,73 @@ class FeedbackProfileStore:
         descriptors: dict[int, dict[str, object]],
         keep_ids: set[int],
     ) -> dict[str, object]:
-        """Record labeled KEEP & ERASE descriptors for ``(job_id, page)``, replacing prior ones."""
+        """Atomically record labeled KEEP & ERASE descriptors for ``(job_id, page)``."""
         if not descriptors:
             return self.stats()
 
         now = datetime.now(UTC).isoformat()
-        with _PROFILE_LOCK:
-            data = self._load_unlocked()
-            # Replace any prior samples from the same (job_id, page) so repeated edits don't bias
-            keep_list = [
-                s
-                for s in data["keep_samples"]
-                if not (s.get("job_id") == job_id and s.get("page") == page)
-            ]
-            erase_list = [
-                s
-                for s in data["erase_samples"]
-                if not (s.get("job_id") == job_id and s.get("page") == page)
-            ]
+        rows_to_insert = [
+            (
+                "keep" if rid in keep_ids else "erase",
+                job_id,
+                int(page),
+                float(desc["cx"]),
+                float(desc["cy"]),
+                json.dumps(desc["features"]),
+                now,
+            )
+            for rid, desc in descriptors.items()
+        ]
 
-            for rid, desc in descriptors.items():
-                entry = {
-                    "features": desc["features"],
-                    "cx": desc["cx"],
-                    "cy": desc["cy"],
-                    "job_id": job_id,
-                    "page": page,
-                    "timestamp": now,
-                }
-                if rid in keep_ids:
-                    keep_list.append(entry)
-                else:
-                    erase_list.append(entry)
+        with connect_db(self.db_path, storage_dir=self.storage_dir) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                # Replace any prior samples from the same (job_id, page) so repeated edits don't bias
+                conn.execute(
+                    "DELETE FROM feedback_samples WHERE job_id = ? AND page = ?",
+                    (job_id, int(page)),
+                )
+                conn.executemany(
+                    """
+                    INSERT INTO feedback_samples (
+                        label, job_id, page, cx, cy, features_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
+                # Cap history length keeping newest entries per label
+                for label, cap in (("keep", MAX_KEEP_SAMPLES), ("erase", MAX_ERASE_SAMPLES)):
+                    conn.execute(
+                        """
+                        DELETE FROM feedback_samples
+                        WHERE label = ?
+                          AND id NOT IN (
+                              SELECT id FROM feedback_samples
+                              WHERE label = ?
+                              ORDER BY id DESC
+                              LIMIT ?
+                          )
+                        """,
+                        (label, label, cap),
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('feedback_updated_at', ?)",
+                    (now,),
+                )
+                count_rows = conn.execute(
+                    "SELECT label, COUNT(*) AS cnt FROM feedback_samples GROUP BY label"
+                ).fetchall()
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
 
-            # Cap history length keeping newest entries
-            data["keep_samples"] = keep_list[-MAX_KEEP_SAMPLES:]
-            data["erase_samples"] = erase_list[-MAX_ERASE_SAMPLES:]
-            data["updated_at"] = now
-            self._save_unlocked(data)
-            return {
-                "keep_count": len(data["keep_samples"]),
-                "erase_count": len(data["erase_samples"]),
-                "updated_at": now,
-            }
+        counts = {str(r["label"]): int(r["cnt"]) for r in count_rows}
+        return {
+            "keep_count": counts.get("keep", 0),
+            "erase_count": counts.get("erase", 0),
+            "updated_at": now,
+        }
 
     def predict_auto_keep(
         self,

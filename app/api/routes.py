@@ -57,7 +57,8 @@ def get_feedback_stats(
     settings: Settings = Depends(get_settings),
 ) -> FeedbackStatsResponse:
     """Return learned Keep/Erase sample counts for the persistent feedback profile."""
-    return FeedbackStatsResponse(**FeedbackProfileStore(settings.storage_dir).stats())
+    store = FeedbackProfileStore(settings.storage_dir, db_path=settings.resolve_database_path())
+    return FeedbackStatsResponse(**store.stats())
 
 
 @router.delete("/feedback", response_model=FeedbackStatsResponse)
@@ -65,17 +66,23 @@ def reset_feedback_profile(
     settings: Settings = Depends(get_settings),
 ) -> FeedbackStatsResponse:
     """Clear all learned Keep/Erase preferences from the persistent feedback profile."""
-    return FeedbackStatsResponse(**FeedbackProfileStore(settings.storage_dir).clear())
+    store = FeedbackProfileStore(settings.storage_dir, db_path=settings.resolve_database_path())
+    return FeedbackStatsResponse(**store.clear())
 
 
 @router.get("/jobs", response_model=list[JobSummary])
 def list_jobs(
     limit: int = Query(default=50, ge=1, le=200),
+    job_status: str | None = Query(default=None, alias="status"),
+    q: str | None = Query(default=None),
     settings: Settings = Depends(get_settings),
 ) -> list[JobSummary]:
-    """List saved worksheet jobs from persistent storage, newest first."""
+    """List saved worksheet jobs from SQLite metadata store, newest first."""
     storage = JobStorage(settings)
-    return [rec.to_summary(api_prefix=settings.api_prefix) for rec in storage.list_jobs(limit=limit)]
+    return [
+        rec.to_summary(api_prefix=settings.api_prefix)
+        for rec in storage.list_jobs(limit=limit, status=job_status, q=q)
+    ]
 
 
 @router.post(

@@ -134,7 +134,8 @@ def test_feedback_profile_store_persistence_dedupe_and_clear(tmp_path: Path) -> 
     stats1 = store.record_page_feedback("job-1", 1, p1_desc, keep_ids={1})
     assert stats1["keep_count"] == 1
     assert stats1["erase_count"] == 2
-    assert (tmp_path / "feedback_profile.json").exists()
+    assert (tmp_path / "clearsheet.db").exists()
+    assert not (tmp_path / "feedback_profile.json").exists()
 
     # Re-recording the same (job-1, page 1) must replace previous samples rather than duplicate
     stats2 = store.record_page_feedback("job-1", 1, p1_desc, keep_ids={1})
@@ -147,11 +148,12 @@ def test_feedback_profile_store_persistence_dedupe_and_clear(tmp_path: Path) -> 
     p2_desc = extract_region_features(p2_bgr, p2_prob, p2_lbl, p2_regs, printed_mask=p2_prt)
     assert store_reloaded.predict_auto_keep(p2_desc) == [1]
 
-    # Clear wipes disk file and resets counts
+    # Clear wipes all learned samples in SQLite and resets counts
     cleared = store_reloaded.clear()
     assert cleared["keep_count"] == 0
     assert cleared["erase_count"] == 0
-    assert not (tmp_path / "feedback_profile.json").exists()
+    assert store_reloaded.load()["keep_samples"] == []
+    assert store_reloaded.load()["erase_samples"] == []
 
 
 def test_margin_zone_recurring_bonus() -> None:

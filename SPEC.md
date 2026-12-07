@@ -31,10 +31,11 @@ worksheet-clearing-app/
 │   └── install_rocm_deps.py     # Installs Python deps in ROCm image preserving GPU ORT
 ├── app/
 │   ├── main.py                  # FastAPI entrypoint (lifespan recovery, /health, frontend static mount)
-│   ├── config.py                # Env/.env settings (model paths, device, MIGraphX cache, tile size, PDF DPI)
+│   ├── config.py                # Env/.env settings (model paths, device, SQLite path, MIGraphX cache, tile size, PDF DPI)
+│   ├── db.py                    # WAL-mode SQLite metadata database (jobs + feedback_samples + legacy JSON auto-migration)
 │   ├── events.py                # Dual-mode SSE broker (Redis Pub/Sub + in-process asyncio.Queue)
 │   ├── schemas.py               # Pydantic v2 API, region, and job state models
-│   ├── storage.py               # Job metadata (Redis + disk), SSE publish hook & artifact storage
+│   ├── storage.py               # Job metadata (SQLite WAL), SSE publish hook & filesystem artifact storage
 │   ├── api/
 │   │   └── routes.py            # /jobs, /events, /cancel, /retry, /reprocess, /propagate-keep, /touchup, /files, /result, /export/a4
 │   ├── worker/
@@ -47,10 +48,10 @@ worksheet-clearing-app/
 │       ├── s3_segment.py        # Overlapping tile handwriting segmentation (4-class IS-Net ONNX / PyTorch / Heuristic)
 │       ├── s4_inpaint.py        # Rule protection, hysteresis dilation, region extraction & hybrid LaMa ONNX inpainting
 │       ├── s5_postprocess.py    # Background whitening, bw_print, A4 scaling, PNG/multi-page PDF export
-│       └── feedback.py          # Persistent Keep/Erase visual signature learning & cross-page pattern matching
+│       └── feedback.py          # Persistent Keep/Erase visual signature learning (SQLite) & cross-page pattern matching
 ├── frontend/                    # React + TypeScript + Vite Web Studio
 ├── models/                      # Pretrained weights (segment_isnet.onnx, lama_fp32.onnx)
-└── tests/                       # Pytest suite (43 unit & integration tests)
+└── tests/                       # Pytest suite (46 unit & integration tests)
 ```
 
 ---
@@ -83,7 +84,7 @@ worksheet-clearing-app/
 ### Stage 4: Rule Protection, Mask Refinement, Region Extraction & Generative Inpainting (`s4_inpaint.py`)
 - **Printed-Rule Protection:** Detects thin, straight, neutral-black horizontal/vertical printed rules (answer underlines, box borders, section dividers) via directional morphological opening and guards them before hysteresis/dilation so underlines are never unexpectedly erased while still allowing colored/crossing strokes at intersections.
 - **Hysteresis & Mask Dilation:** Applies dual-threshold hysteresis stroke completion (`0.52 × threshold` weak support connected to strong seeds), sub-12 px speckle cleanup, ink-aware halo growth (blocked from high-confidence printed glyphs and rules), and `cv2.dilate` (`3×3` elliptical kernel, `iterations=1–3`) to enclose pencil/ink halos cleanly.
-- **Interactive Region Extraction & Learned Keep/Erase Profile (`feedback.py`):** Groups detected strokes into clickable bounding-box sections (`id, x, y, width, height, area, action, auto_kept`) and supports selectively excluding user-marked `keep` regions before/after inpainting via instant cached compositing. Selective manual KEEP/ERASE edits update a persistent profile (`storage/feedback_profile.json`) of 14-dimensional visual/spatial region descriptors that automatically protect matching printed elements on future uploads (`use_learned_profile=true`) or across remaining pages of a multi-page workbook (`/propagate-keep`).
+- **Interactive Region Extraction & Learned Keep/Erase Profile (`feedback.py`):** Groups detected strokes into clickable bounding-box sections (`id, x, y, width, height, area, action, auto_kept`) and supports selectively excluding user-marked `keep` regions before/after inpainting via instant cached compositing. Selective manual KEEP/ERASE edits update a persistent SQLite table (`feedback_samples` inside `storage/clearsheet.db`) of 14-dimensional visual/spatial region descriptors that automatically protect matching printed elements on future uploads (`use_learned_profile=true`) or across remaining pages of a multi-page workbook (`/propagate-keep`).
 - **Hybrid LaMa Inpainting:** Fills isolated strokes sitting purely on blank white paper with smooth local paper background (eliminating dark ink ghosts and speeding up CPU runs), and passes every stroke touching printed underlines, boxes, or text into native-resolution tiled **LaMa ONNX** (`models/lama_fp32.onnx`, or optional `simple-lama-inpainting` / line-preserving OpenCV fallback) to reconstruct broken lines and grid geometry.
 
 ### Stage 5: Print Post-Processing & Export (`s5_postprocess.py`)
@@ -146,27 +147,27 @@ worksheet-clearing-app/
 ### `POST /api/v1/jobs/{job_id}/cancel` & `POST /api/v1/jobs/{job_id}/retry`
 - `POST /api/v1/jobs/{job_id}/cancel`: Marks a `queued`/`processing` job as `status="failed"`, `stage="cancelled"`, clears Redis fan-in state, and publishes an SSE update so remaining queued page tasks skip immediately.
 - `POST /api/v1/jobs/{job_id}/retry` (`202 Accepted`): Validates that the job's persisted input files exist on disk, resets state to `queued`, and re-enqueues processing.
-- **Startup Recovery:** On FastAPI startup (`lifespan`), `recover_interrupted_jobs()` scans persisted `storage/*/job.json` records and marks stale `queued`/`processing` jobs left behind by a restart/crash as `failed` (`"Interrupted by service restart — click Retry to run again."`), leaving active Redis fan-in jobs untouched.
+- **Startup Recovery:** On FastAPI startup (`lifespan`), `recover_interrupted_jobs()` queries indexed `queued`/`processing` rows in `storage/clearsheet.db` and marks stale jobs left behind by a restart/crash as `failed` (`"Interrupted by service restart — click Retry to run again."`), leaving active Redis fan-in jobs untouched.
 
 ### `POST /api/v1/jobs/{job_id}/reprocess`
-- **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched), `learn_feedback` (`bool`, default `true` — records selective Keep/Erase choices into `feedback_profile.json`), and optional `page` (`1`-indexed integer to update **only that single page**, or omitted to update all pages in parallel).
+- **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched), `learn_feedback` (`bool`, default `true` — records selective Keep/Erase choices into `feedback_samples` in SQLite), and optional `page` (`1`-indexed integer to update **only that single page**, or omitted to update all pages in parallel).
 - **Response (`202 Accepted`):** Updated `JobStatusResponse` (reuses cached Stage 2 & 3 intermediates, skips Stages 1–3, runs instant cached compositing when sensitivity did not change, and increments `revision` on completion).
 
 ### `POST /api/v1/jobs/{job_id}/pages/{page}/propagate-keep`
 - **Request (`application/json`):** `{ "keep_ids": [1, 4], "include_global_profile": false }`.
-- **Response (`200 OK`):** Applies `keep_ids` on `page`, records selective feedback into `feedback_profile.json`, matches visually/spatially similar regions across all remaining pages of the job via instant cached compositing, and returns `{ "job", "auto_kept_by_page", "total_auto_kept", "feedback" }`.
+- **Response (`200 OK`):** Applies `keep_ids` on `page`, records selective feedback into SQLite `feedback_samples`, matches visually/spatially similar regions across all remaining pages of the job via instant cached compositing, and returns `{ "job", "auto_kept_by_page", "total_auto_kept", "feedback" }`.
 
 ### `GET /api/v1/feedback` & `DELETE /api/v1/feedback`
 - `GET /api/v1/feedback`: Returns learned sample counts `{ "keep_count", "erase_count", "updated_at" }`.
-- `DELETE /api/v1/feedback`: Clears `storage/feedback_profile.json` and resets all learned counts to `0`.
+- `DELETE /api/v1/feedback`: Clears `feedback_samples` in `storage/clearsheet.db` and resets all learned counts to `0`.
 
 ### `POST /api/v1/jobs/{job_id}/pages/{page}/touchup`
 - **Request:** `multipart/form-data` with `file` (PNG exported from HTML5 Canvas).
 - **Response (`200 OK`):** Overwrites `page_{page}_clean.png`, refreshes the multi-page PDF lazily on download, bumps `revision`, and returns updated `JobStatusResponse`.
 
 ### `GET /api/v1/jobs` & `DELETE /api/v1/jobs/{job_id}`
-- `GET /api/v1/jobs?limit=50`: Lists persisted jobs from disk (`storage/*/job.json`) sorted newest-first (`job_id`, `title`, `created_at`, `status`, `page_count`, `mode`, `sensitivity`, `revision`, `thumbnail_url`).
-- `DELETE /api/v1/jobs/{job_id}`: Deletes a saved job directory and its Redis state (`204 No Content`).
+- `GET /api/v1/jobs?limit=50&status=&q=`: Lists persisted jobs from SQLite (`storage/clearsheet.db`, with automatic one-time migration of legacy `storage/*/job.json` files) sorted newest-first (`job_id`, `title`, `created_at`, `status`, `page_count`, `mode`, `sensitivity`, `revision`, `thumbnail_url`), with optional `status` and title substring `q` filters.
+- `DELETE /api/v1/jobs/{job_id}`: Deletes a saved job row from SQLite, removes its filesystem artifact directory (`storage/{job_id}/`), and cleans up Redis fan-in keys (`204 No Content`).
 
 ### `GET /api/v1/jobs/{job_id}/result` & `POST /api/v1/export/a4`
 - `GET /api/v1/jobs/{job_id}/result?format=png|pdf&page=1&fit_a4=true&margin_mm=0`: Downloads a single A4 PNG page or the full multi-page A4 PDF (including saved manual touch-ups). Defaults to `margin_mm=0` (Full A4) so already-A4 scans do not shrink; optional `5 / 10 / 15 mm` borders can be added for tightly cropped camera photos.

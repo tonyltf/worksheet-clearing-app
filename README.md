@@ -13,10 +13,10 @@ Self-hosted web service and REST API for restoring photographed or scanned schoo
   3. **Tiled Semantic Handwriting Segmentation (`s3_segment.py`):** Native-resolution overlapping tiled inference (`512×512` or `1024×1024`, `64 px` Hann-blended overlap) using 4-class **IS-Net ONNX** (`guoguo27/handwriting-segmenter`, Apache-2.0), calibrated chromatic pen detection, and **printed colored illustration & pastel panel protection** (preserves cartoons, milk/juice diagrams, pastel equation banners, and colored printed labels).
   4. **Rule- & Box-Protected Mask Refinement & Hybrid LaMa Inpainting (`s4_inpaint.py`):** Morphological printed-rule & small rectangular fill-in-the-blank answer-box (`[ ]`) guard, stronger IS-Net printed-text protection, tight hysteresis + halo completion, clean non-overlapping section extraction, local paper fill for isolated blank-paper strokes, and native-resolution **LaMa ONNX** (`Carve/LaMa-ONNX`) reconstruction for strokes crossing printed lines/text.
   5. **Print Post-Processing & A4 Export (`s5_postprocess.py`):** `color_clean` (snaps `L > 240` paper to `#FFFFFF` while preserving colors), `bw_print`, 300 DPI A4 canvas packing (`2480×3508` px with configurable extra border — defaults to `0 mm` Full A4 so already-A4 scans don't shrink, with `5 / 10 / 15 mm` presets for cropped camera captures), lossless PNG, and multi-page A4 PDF (`img2pdf`).
-- **Persistent Records & Session History:** Every uploaded worksheet is saved on disk under `storage/<job_id>/` and listed in the **Recent Worksheets** panel (survives browser refreshes and server restarts; active jobs also sync with `?job=<id>` in the URL).
+- **Persistent SQLite Metadata & Filesystem Artifacts:** Job records and learned feedback samples are stored atomically in a WAL-mode SQLite database (`storage/clearsheet.db`), while full-resolution PNG/PDF artifacts live under `storage/<job_id>/` (survives browser refreshes and server restarts; active jobs also sync with `?job=<id>` in the URL, and any legacy `job.json` / `feedback_profile.json` files auto-migrate on first boot).
 - **Instant Keep/Erase Compositing & Fast Re-Tuning:** Toggling detected sections between **ERASE** and **KEEP** or switching **Color Clean / B&W Print** composites directly against cached Stage 4 outputs in **< 0.2 s** (zero LaMa re-inference, lazy multi-page PDF rebuild). Adjusting **Sensitivity** (`0.10–0.90`) re-runs only Stages 4 & 5 on **This Page** or **All Pages**.
 - **Interactive Per-Section Erase / Keep Selector & Cross-Page Pattern Propagation:** Click any tightly grouped region box, its `#ID ERASE/KEEP` headline badge, or any row in the synchronized side list (with an optional **Show exact mask** pixel overlay) to toggle between **ERASE** and **KEEP**. On multi-page workbooks, click **Apply Pattern to All Pages** to learn from the current page's KEEP/ERASE selections and instantly auto-keep matching printed elements across all remaining pages via cached compositing.
-- **Persistent Learned Keep/Erase Profile (`storage/feedback_profile.json`):** Selective KEEP/ERASE clicks automatically teach a lightweight visual + spatial matcher (CIELAB ink color, chroma, stroke thickness, fill density, IS-Net probabilities, and margin corner position) that auto-protects matching recurring printed elements (`AUTO` badge) on future uploads — controllable via the upload **Learned Profile** toggle and **Reset** button.
+- **Persistent Learned Keep/Erase Profile (`storage/clearsheet.db`):** Selective KEEP/ERASE clicks automatically teach a lightweight visual + spatial matcher (CIELAB ink color, chroma, stroke thickness, fill density, IS-Net probabilities, and margin corner position) that auto-protects matching recurring printed elements (`AUTO` badge) on future uploads — controllable via the upload **Learned Profile** toggle and **Reset** button.
 - **4-Tool Manual Touch-Up & Draw Studio:** HTML5 Canvas tools (`White Eraser`, `Restore Original`, `Draw Pen` with ink colors, and `Add Text`) with true-to-scale circular brush cursor preview, `[` / `]` resize shortcuts, and Undo/Redo/Reset; edits persist across page switches and are included in multi-page A4 PDF exports.
 - **Real-Time SSE Progress & Crash-Safe Job Recovery:** Streams live per-stage updates over Server-Sent Events (`GET /api/v1/jobs/{id}/events`, backed by Redis Pub/Sub in distributed mode and in-process async queues in inline mode), automatically marks interrupted jobs as retryable on service restart, and provides one-click **Cancel** and **Retry** controls.
 
@@ -69,7 +69,7 @@ podman compose logs -f worker
 ```
 
 > [!TIP]
-> **How `storage/` is mounted in Compose:** [`docker-compose.yml`](docker-compose.yml) mounts a **named volume** (`worksheet_storage:/data/storage`) shared between `api` and `worker` — it does **not** write into `./storage/` in your repo checkout unless you explicitly switch the volume line to a host bind mount (for example, `./storage:/data/storage:U,Z` on rootless Podman + SELinux). Using a named volume avoids host UID/GID permission issues and keeps `job.json`, inputs, outputs, `feedback_profile.json`, and `.migraphx_cache` intact across container rebuilds. Inspect its location with `podman volume ls` and `podman volume inspect <volume_name>`.
+> **How `storage/` is mounted in Compose:** [`docker-compose.yml`](docker-compose.yml) mounts a **named volume** (`worksheet_storage:/data/storage`) shared between `api` and `worker` — it does **not** write into `./storage/` in your repo checkout unless you explicitly switch the volume line to a host bind mount (for example, `./storage:/data/storage:U,Z` on rootless Podman + SELinux). Using a named volume avoids host UID/GID permission issues and keeps `clearsheet.db` (SQLite WAL metadata), per-job PNG/PDF artifacts, and `.migraphx_cache` intact across container rebuilds. Inspect its location with `podman volume ls` and `podman volume inspect <volume_name>`.
 
 **Option 2 — Single Rootless Podman Container (no Redis or Compose needed):**
 ```bash
@@ -97,6 +97,7 @@ Configure via environment variables or a `.env` file in the repo root (loaded au
 | `QUEUE_MODE` | `inline` | `inline` (single-process multi-page thread pool) or `redis` (horizontal page-level fan-out/fan-in across workers) |
 | `PAGE_CONCURRENCY` | `2` | Pages processed concurrently inside `uvicorn` when `QUEUE_MODE=inline` (shares 1 ONNX model copy in RAM) |
 | `ORT_INTRA_OP_NUM_THREADS` | `0` | ONNX Runtime CPU threads per session (`0` = auto-balanced across `PAGE_CONCURRENCY` in inline mode) |
+| `DATABASE_PATH` | `<storage>/clearsheet.db` | Optional override path for the WAL-mode SQLite metadata database (jobs & learned feedback) |
 | `MIGRAPHX_CACHE_DIR` | `<storage>/.migraphx_cache` | Persistent directory for compiled AMD MIGraphX `.mxr` graphs (avoids recompiling after restarts) |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URI when `QUEUE_MODE=redis` |
 | `TILE_SIZE` | `512` | Base tile size (`512` or `1024`; dynamic IS-Net auto-uses `1024` on pages `>= 1024 px`) |
@@ -191,15 +192,15 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 | Method & Endpoint | Description |
 | --- | --- |
 | `GET /health` | Service status, active resolved `device` / `active_provider` / `available_providers`, and loaded ONNX model flags |
-| `GET /api/v1/feedback` | Inspect learned Keep/Erase sample counts stored in `storage/feedback_profile.json` |
+| `GET /api/v1/feedback` | Inspect learned Keep/Erase sample counts stored in `storage/clearsheet.db` (`feedback_samples`) |
 | `DELETE /api/v1/feedback` | Reset and clear all learned Keep/Erase preferences |
-| `GET /api/v1/jobs` | List saved worksheet records from disk (`storage/*/job.json`), newest first, with thumbnails and metadata |
+| `GET /api/v1/jobs` | List saved worksheet records from SQLite (`storage/clearsheet.db`), newest first, with optional `?limit=50&status=...&q=...` filters |
 | `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`, optional `use_learned_profile=true`). Returns `202 Accepted` |
 | `GET /api/v1/jobs/{job_id}` | Fetch current status, progress (`0–100`), active stage, `revision`, artifact URLs, and per-page detected `regions` |
 | `GET /api/v1/jobs/{job_id}/events` | Stream live `JobStatusResponse` updates over Server-Sent Events (`text/event-stream`) until completion or failure |
 | `POST /api/v1/jobs/{job_id}/cancel` | Cancel a queued or in-progress job so remaining page tasks are skipped immediately |
 | `POST /api/v1/jobs/{job_id}/retry` | Re-enqueue a failed, interrupted, or cancelled job using its persisted input files (`202 Accepted`) |
-| `DELETE /api/v1/jobs/{job_id}` | Permanently delete a saved worksheet record and all its stored files |
+| `DELETE /api/v1/jobs/{job_id}` | Permanently delete a saved worksheet record from SQLite and all its stored files |
 | `POST /api/v1/jobs/{job_id}/reprocess` | Re-apply `sensitivity`, `mode`, and/or `keep_regions` (single `page` or all pages) using cached Stage 2 & 3 intermediates and optionally learn selective Keep/Erase feedback |
 | `POST /api/v1/jobs/{job_id}/pages/{page}/propagate-keep` | Learn KEEP/ERASE signatures from one page and instantly auto-keep matching printed elements across all remaining pages via cached compositing |
 | `POST /api/v1/jobs/{job_id}/pages/{page}/touchup` | Save manual HTML5 Canvas edits for a page so multi-page PDF exports include them |
@@ -212,7 +213,7 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 ## Testing & Linting
 
 ```bash
-# Run all 43 unit & integration tests (Stages 1–5, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
+# Run all 46 unit & integration tests (Stages 1–5, SQLite metadata & migration, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

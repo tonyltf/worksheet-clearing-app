@@ -1,8 +1,7 @@
-"""Job metadata persistence (Redis + filesystem fallback) and artifact file storage."""
+"""Job metadata persistence (SQLite WAL) and filesystem artifact storage."""
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
 from datetime import UTC, datetime
@@ -11,18 +10,23 @@ from pathlib import Path
 import redis
 
 from app.config import Settings, get_settings
+from app.db import connect_db, ensure_database
 from app.schemas import JobRecord
 
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class JobStorage:
-    """Manages job records and uploaded/processed image artifacts on disk and Redis."""
+    """Manages job metadata in SQLite (WAL) and uploaded/processed image artifacts on disk."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self.root = self.settings.storage_dir
         self.root.mkdir(parents=True, exist_ok=True)
+        self.db_path = ensure_database(
+            self.settings.resolve_database_path(),
+            storage_dir=self.root,
+        )
         self._redis_client: redis.Redis | None = None
         self._redis_checked = False
 
@@ -54,78 +58,203 @@ class JobStorage:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _job_json_path(self, job_id: str) -> Path:
-        d = self.job_dir(job_id)
-        d.mkdir(parents=True, exist_ok=True)
-        return d / "job.json"
-
     def save_job(self, record: JobRecord) -> None:
+        """Atomically upsert a job record into SQLite and publish an SSE status update."""
+        now = datetime.now(UTC).isoformat()
         if not record.created_at:
-            record.created_at = datetime.now(UTC).isoformat()
+            record.created_at = now
         payload = record.model_dump_json()
-        json_path = self._job_json_path(record.job_id)
-        tmp_path = json_path.with_suffix(".json.tmp")
-        tmp_path.write_text(payload, encoding="utf-8")
-        tmp_path.replace(json_path)
 
-        client = self._get_redis()
-        if client is not None:
-            client.set(f"worksheet:job:{record.job_id}", payload)
+        with connect_db(self.db_path, storage_dir=self.root) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO jobs (
+                        job_id, title, created_at, updated_at, status, stage, progress,
+                        mode, sensitivity, auto_dewarp, use_learned_profile, output_format,
+                        page_count, revision, error, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(job_id) DO UPDATE SET
+                        title = excluded.title,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at,
+                        status = excluded.status,
+                        stage = excluded.stage,
+                        progress = excluded.progress,
+                        mode = excluded.mode,
+                        sensitivity = excluded.sensitivity,
+                        auto_dewarp = excluded.auto_dewarp,
+                        use_learned_profile = excluded.use_learned_profile,
+                        output_format = excluded.output_format,
+                        page_count = excluded.page_count,
+                        revision = excluded.revision,
+                        error = excluded.error,
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        record.job_id,
+                        record.title,
+                        record.created_at,
+                        now,
+                        record.status,
+                        record.stage,
+                        int(record.progress),
+                        record.mode,
+                        float(record.sensitivity),
+                        int(record.auto_dewarp),
+                        int(record.use_learned_profile),
+                        record.output_format,
+                        len(record.input_files),
+                        int(record.revision),
+                        record.error,
+                        payload,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
 
         from app.events import publish_job_status
 
-        publish_job_status(record, self.settings, redis_client=client)
+        publish_job_status(record, self.settings, redis_client=self._get_redis())
+
+    def update_progress_if_active(
+        self,
+        job_id: str,
+        stage: str,
+        progress: int,
+    ) -> JobRecord | None:
+        """Atomically advance ``stage``/``progress`` only if the job is not completed or cancelled."""
+        if not SAFE_FILENAME_RE.match(job_id):
+            return None
+
+        updated_record: JobRecord | None = None
+        now = datetime.now(UTC).isoformat()
+
+        with connect_db(self.db_path, storage_dir=self.root) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    "SELECT payload_json FROM jobs WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK;")
+                    return None
+                rec = JobRecord.model_validate_json(row["payload_json"])
+                if rec.status in ("completed", "failed") or rec.stage == "cancelled":
+                    conn.execute("ROLLBACK;")
+                    return None
+
+                next_progress = max(rec.progress, min(96, int(progress)))
+                if rec.status == "processing" and rec.stage == stage and rec.progress == next_progress:
+                    conn.execute("ROLLBACK;")
+                    return rec
+
+                rec.status = "processing"
+                rec.stage = stage
+                rec.progress = next_progress
+                payload = rec.model_dump_json()
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = ?, stage = ?, progress = ?, updated_at = ?, payload_json = ?
+                    WHERE job_id = ?
+                    """,
+                    (rec.status, rec.stage, rec.progress, now, payload, job_id),
+                )
+                conn.execute("COMMIT;")
+                updated_record = rec
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+        if updated_record is not None:
+            from app.events import publish_job_status
+
+            publish_job_status(updated_record, self.settings, redis_client=self._get_redis())
+        return updated_record
 
     def get_job(self, job_id: str) -> JobRecord | None:
+        """Fetch a single job record from SQLite."""
         if not SAFE_FILENAME_RE.match(job_id):
             return None
-
-        client = self._get_redis()
-        if client is not None:
-            raw = client.get(f"worksheet:job:{job_id}")
-            if raw:
-                return JobRecord.model_validate_json(raw)
-
-        json_path = self.job_dir(job_id) / "job.json"
-        if not json_path.exists():
+        with connect_db(self.db_path, storage_dir=self.root) as conn:
+            row = conn.execute("SELECT payload_json FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
             return None
-        record = JobRecord.model_validate(json.loads(json_path.read_text(encoding="utf-8")))
-        if not record.created_at:
-            mtime = datetime.fromtimestamp(json_path.stat().st_mtime, tz=UTC)
-            record.created_at = mtime.isoformat()
-        return record
+        return JobRecord.model_validate_json(row["payload_json"])
 
-    def list_jobs(self, limit: int = 50) -> list[JobRecord]:
-        """Return saved job records from disk sorted newest-first."""
-        records: list[tuple[float, JobRecord]] = []
-        if not self.root.exists():
-            return []
+    def list_jobs(
+        self,
+        limit: int = 50,
+        status: str | None = None,
+        q: str | None = None,
+    ) -> list[JobRecord]:
+        """Return saved job records from SQLite sorted newest-first."""
+        clauses: list[str] = []
+        params: list[object] = []
 
-        for entry in self.root.iterdir():
-            if not entry.is_dir() or not SAFE_FILENAME_RE.match(entry.name):
-                continue
-            json_path = entry / "job.json"
-            if not json_path.is_file():
-                continue
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if q:
+            clauses.append("LOWER(title) LIKE ?")
+            params.append(f"%{q.strip().lower()}%")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT payload_json FROM jobs {where_sql} ORDER BY created_at DESC LIMIT ?"
+        params.append(int(limit))
+
+        with connect_db(self.db_path, storage_dir=self.root) as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        records: list[JobRecord] = []
+        for row in rows:
             try:
-                rec = JobRecord.model_validate(json.loads(json_path.read_text(encoding="utf-8")))
-                mtime = json_path.stat().st_mtime
-                if not rec.created_at:
-                    rec.created_at = datetime.fromtimestamp(mtime, tz=UTC).isoformat()
-                records.append((mtime, rec))
+                records.append(JobRecord.model_validate_json(row["payload_json"]))
             except Exception:
                 continue
+        return records
 
-        records.sort(key=lambda item: (item[1].created_at, item[0]), reverse=True)
-        return [rec for _, rec in records[:limit]]
+    def list_active_jobs(self) -> list[JobRecord]:
+        """Return all currently ``queued`` or ``processing`` jobs using the status index."""
+        with connect_db(self.db_path, storage_dir=self.root) as conn:
+            rows = conn.execute(
+                """
+                SELECT payload_json FROM jobs
+                WHERE status IN ('queued', 'processing')
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+        records: list[JobRecord] = []
+        for row in rows:
+            try:
+                records.append(JobRecord.model_validate_json(row["payload_json"]))
+            except Exception:
+                continue
+        return records
 
     def delete_job(self, job_id: str) -> bool:
-        """Delete a persisted job record and all its uploaded/processed files."""
+        """Delete a persisted job record from SQLite and remove its files from disk."""
         if not SAFE_FILENAME_RE.match(job_id):
             return False
+
+        deleted_db = False
+        with connect_db(self.db_path, storage_dir=self.root) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+                deleted_db = cur.rowcount > 0
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
         target_dir = self.job_dir(job_id)
-        existed = target_dir.exists()
-        if existed:
+        existed_dir = target_dir.exists()
+        if existed_dir:
             shutil.rmtree(target_dir, ignore_errors=True)
 
         client = self._get_redis()
@@ -136,7 +265,7 @@ class JobStorage:
                 f"worksheet:job:{job_id}:done_count",
                 f"worksheet:job:{job_id}:expected_count",
             )
-        return existed
+        return deleted_db or existed_dir
 
     def save_input_file(self, job_id: str, page_index: int, original_name: str, data: bytes) -> str:
         ext = Path(original_name).suffix.lower()

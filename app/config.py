@@ -24,9 +24,16 @@ class Settings(BaseSettings):
     app_name: str = "AI Worksheet & Homework Clearing Service"
     api_prefix: str = "/api/v1"
 
-    # Runtime directories
+    # Runtime directories & metadata DB
     models_dir: Path = Field(default=Path("models"))
     storage_dir: Path = Field(default=Path("storage"))
+    database_path: Path | None = None
+
+    def resolve_database_path(self) -> Path:
+        """Return SQLite metadata database path (defaults to ``<storage_dir>/clearsheet.db``)."""
+        if self.database_path is not None:
+            return self.database_path
+        return self.storage_dir / "clearsheet.db"
 
     # Optional explicit weight overrides
     segment_model_path: Path | None = None
