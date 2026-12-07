@@ -13,6 +13,13 @@ interface TouchupCanvasProps {
   onModifiedChange?: (editCount: number) => void;
 }
 
+interface HoverCursorState {
+  visible: boolean;
+  x: number;
+  y: number;
+  scale: number;
+}
+
 const INK_COLORS = [
   { label: 'Black', value: '#111111' },
   { label: 'Dark Gray', value: '#4B5563' },
@@ -31,17 +38,24 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
     const lastPtRef = useRef<{ x: number; y: number } | null>(null);
 
     const [tool, setTool] = useState<TouchupTool>('eraser');
-    const [brushSize, setBrushSize] = useState<number>(24);
-    const [penSize, setPenSize] = useState<number>(4);
-    const [fontSize, setFontSize] = useState<number>(36);
+    const [brushSize, setBrushSize] = useState<number>(48);
+    const [penSize, setPenSize] = useState<number>(6);
+    const [fontSize, setFontSize] = useState<number>(42);
     const [inkColor, setInkColor] = useState<string>('#111111');
     const [stampText, setStampText] = useState<string>('');
 
     const [editCount, setEditCount] = useState<number>(0);
     const [canRedo, setCanRedo] = useState<boolean>(false);
     const [dimensions, setDimensions] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+    const [displayScale, setDisplayScale] = useState<number>(1);
     const [loaded, setLoaded] = useState<boolean>(false);
     const [origLoaded, setOrigLoaded] = useState<boolean>(false);
+    const [cursor, setCursor] = useState<HoverCursorState>({
+      visible: false,
+      x: 0,
+      y: 0,
+      scale: 1,
+    });
 
     useImperativeHandle(ref, () => ({
       exportBlob: () =>
@@ -76,6 +90,15 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
       syncHistoryState();
     };
 
+    const updateDisplayScale = () => {
+      const canvas = canvasRef.current;
+      if (!canvas || canvas.width <= 0) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0) {
+        setDisplayScale(rect.width / canvas.width);
+      }
+    };
+
     useEffect(() => {
       setLoaded(false);
       const img = new Image();
@@ -92,12 +115,24 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
         historyRef.current = [ctx.getImageData(0, 0, canvas.width, canvas.height)];
         historyIndexRef.current = 0;
         setDimensions({ w: img.naturalWidth, h: img.naturalHeight });
+        // Pick a comfortable default brush diameter proportional to scan DPI (~2.5% of page width)
+        const smartBrush = Math.max(24, Math.min(96, Math.round(img.naturalWidth * 0.025)));
+        setBrushSize(smartBrush);
         setLoaded(true);
         syncHistoryState();
+        window.requestAnimationFrame(updateDisplayScale);
       };
       img.src = cleanedUrl;
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [cleanedUrl]);
+
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas || typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(updateDisplayScale);
+      observer.observe(canvas);
+      return () => observer.disconnect();
+    }, [loaded]);
 
     useEffect(() => {
       setOrigLoaded(false);
@@ -117,6 +152,25 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
       img.src = originalUrl;
     }, [originalUrl]);
 
+    // Keyboard shortcuts: [ and ] decrease/increase active brush or pen size while working
+    useEffect(() => {
+      const onKeyDown = (e: KeyboardEvent) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        if (e.key !== '[' && e.key !== ']') return;
+        const delta = e.key === ']' ? 1 : -1;
+        if (tool === 'pen') {
+          setPenSize((prev) => Math.max(2, Math.min(48, prev + delta * 2)));
+        } else if (tool === 'text') {
+          setFontSize((prev) => Math.max(16, Math.min(140, prev + delta * 4)));
+        } else {
+          setBrushSize((prev) => Math.max(6, Math.min(220, prev + delta * 8)));
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [tool]);
+
     const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
       const canvas = canvasRef.current!;
       const rect = canvas.getBoundingClientRect();
@@ -126,6 +180,21 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
         x: (e.clientX - rect.left) * scaleX,
         y: (e.clientY - rect.top) * scaleY,
       };
+    };
+
+    const updateHoverCursor = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const canvas = canvasRef.current;
+      if (!canvas || canvas.width <= 0) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const scale = rect.width / canvas.width;
+      setDisplayScale(scale);
+      setCursor({
+        visible: true,
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top,
+        scale,
+      });
     };
 
     const paintRestoreSegment = (
@@ -145,24 +214,37 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
       const step = Math.max(1, radius * 0.35);
       const steps = Math.max(1, Math.ceil(dist / step));
 
+      const ratioX = origCanvas.width / canvas.width;
+      const ratioY = origCanvas.height / canvas.height;
+      const pad = Math.ceil(radius) + 2;
+
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
         const x = from.x + dx * t;
         const y = from.y + dy * t;
+
+        const dstX = Math.max(0, Math.floor(x - pad));
+        const dstY = Math.max(0, Math.floor(y - pad));
+        const dstX2 = Math.min(canvas.width, Math.ceil(x + pad));
+        const dstY2 = Math.min(canvas.height, Math.ceil(y + pad));
+        const dstW = dstX2 - dstX;
+        const dstH = dstY2 - dstY;
+        if (dstW <= 0 || dstH <= 0) continue;
+
         ctx.save();
         ctx.beginPath();
         ctx.arc(x, y, radius, 0, Math.PI * 2);
         ctx.clip();
         ctx.drawImage(
           origCanvas,
-          0,
-          0,
-          origCanvas.width,
-          origCanvas.height,
-          0,
-          0,
-          canvas.width,
-          canvas.height,
+          dstX * ratioX,
+          dstY * ratioY,
+          dstW * ratioX,
+          dstH * ratioY,
+          dstX,
+          dstY,
+          dstW,
+          dstH,
         );
         ctx.restore();
       }
@@ -215,6 +297,7 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
       const canvas = canvasRef.current;
       if (!canvas) return;
 
+      updateHoverCursor(e);
       const pt = getCanvasPoint(e);
       if (tool === 'text') {
         placeTextStamp(pt);
@@ -228,10 +311,15 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      updateHoverCursor(e);
       if (!isDrawingRef.current || !lastPtRef.current) return;
       const pt = getCanvasPoint(e);
       paintStrokeSegment(lastPtRef.current, pt);
       lastPtRef.current = pt;
+    };
+
+    const handlePointerLeave = () => {
+      setCursor((prev) => (prev.visible ? { ...prev, visible: false } : prev));
     };
 
     const finishStroke = () => {
@@ -271,6 +359,9 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
     };
 
     const activeSize = tool === 'pen' ? penSize : tool === 'text' ? fontSize : brushSize;
+    const activeScale = cursor.visible ? cursor.scale : displayScale;
+    const screenDiameter = Math.max(4, activeSize * activeScale);
+    const previewSwatchDiameter = Math.max(4, Math.min(28, screenDiameter));
 
     return (
       <div className="touchup-shell" id="touchup-canvas-container">
@@ -357,7 +448,7 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
               className="range-input"
               type="range"
               min={tool === 'pen' ? 2 : tool === 'text' ? 16 : 6}
-              max={tool === 'pen' ? 32 : tool === 'text' ? 96 : 64}
+              max={tool === 'pen' ? 48 : tool === 'text' ? 140 : 220}
               value={activeSize}
               onChange={(e) => {
                 const v = Number(e.target.value);
@@ -369,6 +460,22 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
             <span className="mono-value" id="brush-size-value">
               {activeSize}px
             </span>
+            {tool !== 'text' && (
+              <span
+                className="brush-size-preview-box"
+                title={`On-screen brush diameter (~${Math.round(screenDiameter)}px). Tip: press [ or ] to resize.`}
+              >
+                <span
+                  className={`brush-size-preview-dot tool-${tool}`}
+                  style={{
+                    width: `${previewSwatchDiameter}px`,
+                    height: `${previewSwatchDiameter}px`,
+                    borderColor: tool === 'pen' ? inkColor : undefined,
+                    backgroundColor: tool === 'pen' ? inkColor : undefined,
+                  }}
+                />
+              </span>
+            )}
           </div>
 
           {(tool === 'pen' || tool === 'text') && (
@@ -402,9 +509,11 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
             </div>
           )}
 
-          {tool === 'restore' && (
+          {tool !== 'text' && (
             <span className="tool-hint">
-              Brush over wrongly erased areas to restore original printed ink or drawings.
+              {tool === 'restore'
+                ? 'Green ring shows exact restore area · Press [ / ] to resize'
+                : 'Ring shows exact brush size · Press [ / ] to resize'}
             </span>
           )}
         </div>
@@ -413,13 +522,48 @@ export const TouchupCanvas = React.forwardRef<TouchupCanvasHandle, TouchupCanvas
           <canvas
             id="touchup-canvas"
             ref={canvasRef}
-            className={`touchup-canvas ${tool === 'text' ? 'cursor-text' : ''}`}
+            className={`touchup-canvas ${tool === 'text' ? 'cursor-text' : 'cursor-brush-ring'}`}
             aria-label={`Manual touch-up canvas for page ${pageNumber}`}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
+            onPointerEnter={updateHoverCursor}
+            onPointerLeave={handlePointerLeave}
             onPointerUp={finishStroke}
             onPointerCancel={finishStroke}
           />
+
+          {cursor.visible && tool !== 'text' && (
+            <div
+              id="touchup-brush-cursor"
+              className={`brush-cursor-ring tool-${tool}`}
+              aria-hidden="true"
+              style={{
+                left: `${cursor.x}px`,
+                top: `${cursor.y}px`,
+                width: `${screenDiameter}px`,
+                height: `${screenDiameter}px`,
+                borderColor: tool === 'pen' ? inkColor : undefined,
+              }}
+            >
+              <span className="brush-cursor-center" />
+            </div>
+          )}
+
+          {cursor.visible && tool === 'text' && stampText.trim() && (
+            <div
+              id="touchup-text-cursor"
+              className="text-cursor-preview"
+              aria-hidden="true"
+              style={{
+                left: `${cursor.x}px`,
+                top: `${cursor.y}px`,
+                color: inkColor,
+                fontSize: `${Math.max(8, fontSize * activeScale)}px`,
+              }}
+            >
+              {stampText}
+            </div>
+          )}
         </div>
       </div>
     );
