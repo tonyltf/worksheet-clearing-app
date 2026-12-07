@@ -18,6 +18,7 @@ Self-hosted web service and REST API for restoring photographed or scanned schoo
 - **Interactive Per-Section Erase / Keep Selector & Cross-Page Pattern Propagation:** Click any tightly grouped region box, its `#ID ERASE/KEEP` headline badge, or any row in the synchronized side list (with an optional **Show exact mask** pixel overlay) to toggle between **ERASE** and **KEEP**. On multi-page workbooks, click **Apply Pattern to All Pages** to learn from the current page's KEEP/ERASE selections and instantly auto-keep matching printed elements across all remaining pages via cached compositing.
 - **Persistent Learned Keep/Erase Profile (`storage/feedback_profile.json`):** Selective KEEP/ERASE clicks automatically teach a lightweight visual + spatial matcher (CIELAB ink color, chroma, stroke thickness, fill density, IS-Net probabilities, and margin corner position) that auto-protects matching recurring printed elements (`AUTO` badge) on future uploads — controllable via the upload **Learned Profile** toggle and **Reset** button.
 - **4-Tool Manual Touch-Up & Draw Studio:** HTML5 Canvas tools (`White Eraser`, `Restore Original`, `Draw Pen` with ink colors, and `Add Text`) with true-to-scale circular brush cursor preview, `[` / `]` resize shortcuts, and Undo/Redo/Reset; edits persist across page switches and are included in multi-page A4 PDF exports.
+- **Real-Time SSE Progress & Crash-Safe Job Recovery:** Streams live per-stage updates over Server-Sent Events (`GET /api/v1/jobs/{id}/events`, backed by Redis Pub/Sub in distributed mode and in-process async queues in inline mode), automatically marks interrupted jobs as retryable on service restart, and provides one-click **Cancel** and **Retry** controls.
 
 ---
 
@@ -60,9 +61,15 @@ python3 scripts/download_models.py
 # Start Redis + API + 1 Worker (works with podman compose, podman-compose, or docker compose)
 podman compose up --build
 
-# Scale horizontally across multiple pages of the same multi-page PDF
+# Scale horizontally across multiple pages or concurrent jobs
 podman compose up --build --scale worker=4
+
+# Watch worker progress (helpful during first-run GPU kernel compilation)
+podman compose logs -f worker
 ```
+
+> [!TIP]
+> **How `storage/` is mounted in Compose:** [`docker-compose.yml`](docker-compose.yml) mounts a **named volume** (`worksheet_storage:/data/storage`) shared between `api` and `worker` — it does **not** write into `./storage/` in your repo checkout unless you explicitly switch the volume line to a host bind mount (for example, `./storage:/data/storage:U,Z` on rootless Podman + SELinux). Using a named volume avoids host UID/GID permission issues and keeps `job.json`, inputs, outputs, `feedback_profile.json`, and `.migraphx_cache` intact across container rebuilds. Inspect its location with `podman volume ls` and `podman volume inspect <volume_name>`.
 
 **Option 2 — Single Rootless Podman Container (no Redis or Compose needed):**
 ```bash
@@ -81,7 +88,7 @@ podman run --rm -p 8000:8000 \
 
 ## Configuration & Performance Options
 
-Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
+Configure via environment variables or a `.env` file in the repo root (loaded automatically by [`Settings`](app/config.py) and Compose):
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -90,6 +97,7 @@ Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
 | `QUEUE_MODE` | `inline` | `inline` (single-process multi-page thread pool) or `redis` (horizontal page-level fan-out/fan-in across workers) |
 | `PAGE_CONCURRENCY` | `2` | Pages processed concurrently inside `uvicorn` when `QUEUE_MODE=inline` (shares 1 ONNX model copy in RAM) |
 | `ORT_INTRA_OP_NUM_THREADS` | `0` | ONNX Runtime CPU threads per session (`0` = auto-balanced across `PAGE_CONCURRENCY` in inline mode) |
+| `MIGRAPHX_CACHE_DIR` | `<storage>/.migraphx_cache` | Persistent directory for compiled AMD MIGraphX `.mxr` graphs (avoids recompiling after restarts) |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URI when `QUEUE_MODE=redis` |
 | `TILE_SIZE` | `512` | Base tile size (`512` or `1024`; dynamic IS-Net auto-uses `1024` on pages `>= 1024 px`) |
 | `TILE_OVERLAP` | `64` | Overlap in pixels between adjacent tiles |
@@ -97,37 +105,81 @@ Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
 | `MAX_PDF_PAGES` | `30` | Maximum pages expanded per upload batch |
 | `MAX_PDF_UPLOAD_BYTES` | `52428800` | Max PDF upload size (50 MB; images are capped at 20 MB each) |
 
-**AMD Radeon GPU Acceleration (ROCm 7.2+ / MIGraphX — Fedora & Ubuntu):**
+---
 
-*Option A — Rootless Podman Compose (recommended for ROCm 7.2+ hosts):*
+## GPU & Accelerator Setup
+
+ClearSheet uses ONNX Runtime execution providers configured via `DEVICE` (in `.env` or environment). Setting `DEVICE=rocm` (or `cuda`/`dml`) by itself only selects the provider if the matching GPU-enabled ONNX Runtime wheel and GPU device nodes are present — otherwise ClearSheet logs a warning and falls back safely to `CPUExecutionProvider`.
+
+Verify the active provider at any time via `GET /health` (`device`, `configured_device`, `active_provider`, `available_providers`) or by hovering the status pill in the Web UI header.
+
+### 1. AMD Radeon / ROCm 7.2+ (MIGraphX — Fedora & Ubuntu)
+
+#### Host Prerequisites
+1. Install the ROCm kernel/runtime packages for your distro and verify `rocm-smi` detects your GPU.
+2. Add your Linux user to both `video` and `render` so `/dev/kfd` and `/dev/dri/renderD*` are accessible without root:
+   ```bash
+   sudo usermod -aG video,render "$USER"
+   # Log out and log back in (or reboot), then verify:
+   groups
+   ls -l /dev/kfd /dev/dri/renderD*
+   ```
+
+#### Option A — Rootless Podman Compose (`compose.rocm.yml`, Recommended)
+[`Containerfile.rocm`](Containerfile.rocm) builds on AMD's official `docker.io/rocm/onnxruntime:rocm7.2.2_ub24.04_ort1.23_torch2.10.0` image (matching ROCm 7.2.x hosts) and [`compose.rocm.yml`](compose.rocm.yml) passes `/dev/kfd` and `/dev/dri` into both `api` and `worker`:
+
 ```bash
-# 1. Ensure your host user belongs to video & render groups (`groups`)
-# 2. Build Containerfile.rocm (official rocm/onnxruntime ROCm 7.2.2 + MIGraphX) & attach /dev/kfd + /dev/dri:
+# Start Redis + ROCm API + ROCm Worker
 podman compose -f docker-compose.yml -f compose.rocm.yml up --build
-```
-*(In ROCm 7.2 / ONNX Runtime 1.23+, AMD uses `MIGraphXExecutionProvider`; `DEVICE=rocm` activates it automatically and caches compiled `.mxr` graphs under `/data/storage/.migraphx_cache` so restarts stay fast. Optional `HSA_OVERRIDE_GFX_VERSION=...` in `.env` is forwarded automatically. `compose.rocm.yml` uses the OCI annotation `run.oci.keep_original_groups=1` so it works cleanly with both `docker-compose` on Podman's socket and `podman-compose`.)*
 
-*Option B — Native host `.venv`:*
+# Follow worker logs (recommended on first run)
+podman compose -f docker-compose.yml -f compose.rocm.yml logs -f worker
+```
+
+**Important ROCm / Podman notes:**
+- **First-run MIGraphX warmup (30–120 s):** On the very first job, `MIGraphXExecutionProvider` compiles IS-Net and LaMa ONNX graphs into GPU kernels and saves them in `/data/storage/.migraphx_cache` inside the `worksheet_storage` volume. Subsequent pages and container restarts load the cached `.mxr` graphs immediately.
+- **Fedora / `docker-compose` + rootless Podman group passthrough:** `compose.rocm.yml` uses the standard OCI annotation `run.oci.keep_original_groups: "1"` (instead of Podman-CLI-only `group_add: [keep-groups]`), so it works cleanly even when `podman compose` delegates to Docker's `docker-compose` plugin. If your Compose plugin strips `annotations` and you see permission errors on `/dev/kfd`, either add `annotations = ["run.oci.keep_original_groups=1"]` under `[containers]` in `~/.config/containers/containers.conf` or install native `podman-compose`.
+- **SELinux (Fedora/RHEL):** `compose.rocm.yml` sets `security_opt: [label=disable]` so containers can access `/dev/kfd` and `./models` out of the box. Alternatively, run `sudo setsebool -P container_use_devices 1` and remove `label=disable`.
+- **Optional `.env` overrides:** Add `HSA_OVERRIDE_GFX_VERSION=11.0.0` (only if your Radeon/Ryzen iGPU needs an architecture override) or `ROCR_VISIBLE_DEVICES=0` in `.env` — `compose.rocm.yml` forwards both automatically.
+- **Expected `/health` output:** `"device": "rocm"`, `"active_provider": "MIGraphXExecutionProvider"`.
+
+#### Option B — Native Host `.venv` (Linux)
 ```bash
-# Replace CPU onnxruntime with AMD's ROCm/MIGraphX wheel matching your host ROCm release:
+# Replace CPU onnxruntime with AMD's wheel matching your host ROCm release:
 #   ROCm 7.2+: onnxruntime-migraphx (rocm-rel-7.2.2/)
 #   ROCm 6.4:  onnxruntime-rocm (rocm-rel-6.4.2/)
 uv pip uninstall --python .venv/bin/python onnxruntime
 uv pip install --python .venv/bin/python onnxruntime-migraphx -f https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.2/
 
-# Verify provider detection and launch (DEVICE=rocm or DEVICE=auto in .env)
+# Verify provider detection and launch (or put DEVICE=rocm in .env)
 .venv/bin/python -c "import onnxruntime as ort; print(ort.get_available_providers())"
 DEVICE=rocm .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
-*(If a GPU op fails to initialize, ClearSheet logs a warning and falls back safely to `CPUExecutionProvider`. Check `/health` or hover the header status pill to see the active execution provider.)*
 
-**Horizontal scaling for multi-page PDFs (`QUEUE_MODE=redis`):**
+### 2. NVIDIA CUDA (Linux & Windows)
+
 ```bash
-# Scale to 4 parallel workers across pages of the same multi-page PDF
-podman compose up --build --scale worker=4
+# Native .venv: replace CPU onnxruntime with onnxruntime-gpu
+uv pip uninstall --python .venv/bin/python onnxruntime
+uv pip install --python .venv/bin/python onnxruntime-gpu
+
+# Put DEVICE=cuda (or DEVICE=auto) in .env and start
+DEVICE=cuda .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+*(For Docker/Podman with NVIDIA Container Toolkit, build with `onnxruntime-gpu` installed and attach GPUs via `--gpus all` or Podman CDI `--device nvidia.com/gpu=all`.)*
+
+### 3. Windows DirectML (AMD / Intel / NVIDIA GPUs on Windows)
+
+```powershell
+uv pip uninstall --python .venv\Scripts\python.exe onnxruntime
+uv pip install --python .venv\Scripts\python.exe onnxruntime-directml
+$env:DEVICE="dml"
+.venv\Scripts\uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-**Fast CPU-only mode** (keeps full IS-Net ONNX segmentation, runs ~50× faster Stage 4 on CPU):
+### 4. Fast CPU-Only Mode
+
+Keeps full IS-Net ONNX segmentation while running ~50× faster Stage 4 line-bridging inpainting on CPU:
 ```bash
 INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
@@ -143,7 +195,10 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 | `DELETE /api/v1/feedback` | Reset and clear all learned Keep/Erase preferences |
 | `GET /api/v1/jobs` | List saved worksheet records from disk (`storage/*/job.json`), newest first, with thumbnails and metadata |
 | `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`, optional `use_learned_profile=true`). Returns `202 Accepted` |
-| `GET /api/v1/jobs/{job_id}` | Poll status, progress (`0–100`), active stage, `revision`, artifact URLs, and per-page detected `regions` |
+| `GET /api/v1/jobs/{job_id}` | Fetch current status, progress (`0–100`), active stage, `revision`, artifact URLs, and per-page detected `regions` |
+| `GET /api/v1/jobs/{job_id}/events` | Stream live `JobStatusResponse` updates over Server-Sent Events (`text/event-stream`) until completion or failure |
+| `POST /api/v1/jobs/{job_id}/cancel` | Cancel a queued or in-progress job so remaining page tasks are skipped immediately |
+| `POST /api/v1/jobs/{job_id}/retry` | Re-enqueue a failed, interrupted, or cancelled job using its persisted input files (`202 Accepted`) |
 | `DELETE /api/v1/jobs/{job_id}` | Permanently delete a saved worksheet record and all its stored files |
 | `POST /api/v1/jobs/{job_id}/reprocess` | Re-apply `sensitivity`, `mode`, and/or `keep_regions` (single `page` or all pages) using cached Stage 2 & 3 intermediates and optionally learn selective Keep/Erase feedback |
 | `POST /api/v1/jobs/{job_id}/pages/{page}/propagate-keep` | Learn KEEP/ERASE signatures from one page and instantly auto-keep matching printed elements across all remaining pages via cached compositing |
@@ -157,7 +212,7 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 ## Testing & Linting
 
 ```bash
-# Run all 42 unit & integration tests (Stages 1–5, feedback learning, runtime providers, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
+# Run all 43 unit & integration tests (Stages 1–5, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

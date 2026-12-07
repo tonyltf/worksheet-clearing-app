@@ -471,9 +471,17 @@ body {
 
 .progress-header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
   margin-bottom: 0.75rem;
+}
+
+.progress-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.75rem;
 }
 
 .progress-title {
@@ -538,6 +546,43 @@ body {
   font-size: 0.7rem;
   opacity: 0.8;
   margin-bottom: 0.15rem;
+}
+
+/* Failed / Cancelled Job Recovery Panel */
+.failed-job-panel {
+  padding: 1.85rem 1.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
+  border-left: 4px solid var(--accent-vermilion);
+}
+
+.failed-job-copy {
+  min-width: 240px;
+  flex: 1;
+}
+
+.failed-job-title {
+  margin: 0 0 0.35rem;
+  font-family: var(--font-display);
+  font-size: 1.55rem;
+  font-weight: 400;
+  color: var(--ink-primary);
+}
+
+.failed-job-reason {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--accent-vermilion-hover);
+}
+
+.failed-job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
 }
 
 /* Error Banner */

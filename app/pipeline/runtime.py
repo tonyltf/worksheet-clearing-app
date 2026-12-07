@@ -139,6 +139,14 @@ def create_ort_session(
     if intra_op_num_threads > 0:
         sess_opts.intra_op_num_threads = intra_op_num_threads
 
+    if "MIGraphXExecutionProvider" in providers:
+        logger.info(
+            "Creating ONNX session for %s with providers=%s "
+            "(first run on MIGraphX compiles GPU kernels and may take 30-120s)...",
+            Path(model_path).name,
+            providers,
+        )
+
     try:
         session = ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=provider_specs)
         logger.info(

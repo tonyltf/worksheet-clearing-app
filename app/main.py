@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -11,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes import router as api_router
 from app.config import Settings, get_settings
 from app.pipeline.runtime import describe_active_device, get_available_ort_providers
+from app.worker.tasks import recover_interrupted_jobs
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -19,10 +22,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg.storage_dir.mkdir(parents=True, exist_ok=True)
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        recover_interrupted_jobs(cfg)
+        yield
+
     application = FastAPI(
         title=cfg.app_name,
         version="0.1.0",
         description="Self-hosted AI Worksheet & Homework Clearing Service",
+        lifespan=_lifespan,
     )
 
     application.add_middleware(

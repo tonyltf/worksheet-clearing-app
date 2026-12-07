@@ -4,6 +4,8 @@ interface PipelineProgressProps {
   stage: string;
   progress: number;
   pageCount: number;
+  cancelling?: boolean;
+  onCancel?: () => void;
 }
 
 const STAGES = [
@@ -18,6 +20,8 @@ export const PipelineProgress: React.FC<PipelineProgressProps> = ({
   stage,
   progress,
   pageCount,
+  cancelling = false,
+  onCancel,
 }) => {
   const activeIndex = STAGES.findIndex((s) => s.key === stage);
   const completedAll = stage === 'completed' || stage === 'exporting_pdf';
@@ -28,9 +32,22 @@ export const PipelineProgress: React.FC<PipelineProgressProps> = ({
         <h2 className="progress-title">
           Cleaning {pageCount} {pageCount === 1 ? 'worksheet page' : 'worksheet pages'}…
         </h2>
-        <span className="progress-pct" id="progress-percentage">
-          {progress}%
-        </span>
+        <div className="progress-header-actions">
+          <span className="progress-pct" id="progress-percentage">
+            {progress}%
+          </span>
+          {onCancel && (
+            <button
+              id="cancel-job-btn"
+              type="button"
+              className="btn btn-secondary btn-compact"
+              disabled={cancelling}
+              onClick={onCancel}
+            >
+              {cancelling ? 'Cancelling…' : 'Cancel'}
+            </button>
+          )}
+        </div>
       </div>
       <div className="progress-track">
         <div className="progress-fill" style={{ width: `${Math.max(4, progress)}%` }} />

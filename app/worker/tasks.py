@@ -353,7 +353,13 @@ def process_job(
 
     active_pipeline = pipeline or get_shared_pipeline(cfg)
 
+    def _is_cancelled() -> bool:
+        latest = storage.get_job(job_id)
+        return latest is None or latest.stage == "cancelled" or latest.status == "failed"
+
     try:
+        if _is_cancelled():
+            return storage.get_job(job_id) or record
         record.status = "processing"
         record.stage = "dewarping"
         record.progress = 5
@@ -367,6 +373,8 @@ def process_job(
 
         if max_workers <= 1:
             for idx in range(1, total_pages + 1):
+                if _is_cancelled():
+                    return storage.get_job(job_id) or record
                 base_pct = int(((idx - 1) / total_pages) * 90)
                 span_pct = max(1, int(90 / total_pages))
 
@@ -376,6 +384,8 @@ def process_job(
                     _base: int = base_pct,
                     _span: int = span_pct,
                 ) -> None:
+                    if _is_cancelled():
+                        return
                     record.stage = stage_name
                     record.progress = min(98, _base + int(_span * (stage_pct / 100.0)))
                     storage.save_job(record)
@@ -383,6 +393,8 @@ def process_job(
                 page_res = process_single_page(
                     job_id, idx, record, cfg, active_pipeline, progress_callback=_on_progress
                 )
+                if _is_cancelled():
+                    return storage.get_job(job_id) or record
                 results_by_page[idx] = page_res
                 auto_kept = [r.id for r in page_res.regions if r.action == "keep"]
                 if auto_kept:
@@ -407,6 +419,8 @@ def process_job(
                 futures = {pool.submit(_run_page, idx): idx for idx in range(1, total_pages + 1)}
                 for fut in as_completed(futures):
                     page_res = fut.result()
+                    if _is_cancelled():
+                        return storage.get_job(job_id) or record
                     with state_lock:
                         results_by_page[page_res.page] = page_res
                         auto_kept = [r.id for r in page_res.regions if r.action == "keep"]
@@ -419,6 +433,9 @@ def process_job(
                         record.progress = min(96, 5 + int((completed_pages / total_pages) * 90))
                         record.results = [results_by_page[p] for p in sorted(results_by_page)]
                         storage.save_job(record)
+
+        if _is_cancelled():
+            return storage.get_job(job_id) or record
 
         if record.output_format == "pdf":
             record.stage = "exporting_pdf"
@@ -782,11 +799,35 @@ def _handle_redis_page_task(
 
     storage = JobStorage(settings)
     record = storage.get_job(job_id)
-    if record is None:
-        logger.warning("Skipping page task for missing job %s", job_id)
+    if record is None or record.status == "failed" or record.stage == "cancelled":
+        logger.info("Skipping %s for missing/cancelled job %s page %s", kind, job_id, page_index)
         return
 
     pages_key, done_key, expected_key = _fanin_keys(job_id)
+    total_pages = max(1, len(record.input_files))
+
+    def _on_redis_progress(stage_name: str, stage_pct: int) -> None:
+        current = storage.get_job(job_id)
+        if current is None or current.status in ("completed", "failed") or current.stage == "cancelled":
+            return
+        done_raw = client.get(done_key)
+        done_so_far = int(done_raw) if done_raw is not None else 0
+        expected_raw_inner = client.get(expected_key)
+        expected_inner = int(expected_raw_inner) if expected_raw_inner is not None else total_pages
+        base_pct = int((done_so_far / max(1, expected_inner)) * 90)
+        span_pct = max(1, int(90 / max(1, expected_inner)))
+        next_progress = min(
+            96, max(current.progress, 4 + base_pct + int(span_pct * (stage_pct / 100.0)))
+        )
+        if (
+            current.status != "processing"
+            or current.stage != stage_name
+            or next_progress != current.progress
+        ):
+            current.status = "processing"
+            current.stage = stage_name
+            current.progress = next_progress
+            storage.save_job(current)
 
     try:
         if kind == "page_reprocess":
@@ -800,7 +841,20 @@ def _handle_redis_page_task(
                 learn_feedback=learn_feedback,
             )
         else:
-            page_res = process_single_page(job_id, page_index, record, settings, pipeline)
+            page_res = process_single_page(
+                job_id,
+                page_index,
+                record,
+                settings,
+                pipeline,
+                progress_callback=_on_redis_progress,
+            )
+
+        # If the user cancelled the job while this page was executing, discard output cleanly
+        latest_check = storage.get_job(job_id)
+        if latest_check is None or latest_check.status == "failed" or latest_check.stage == "cancelled":
+            client.delete(pages_key, done_key, expected_key)
+            return
 
         client.hset(pages_key, str(page_index), page_res.model_dump_json())
         done_count = int(client.incr(done_key))
@@ -810,6 +864,9 @@ def _handle_redis_page_task(
         if done_count >= expected_count:
             # Atomic fan-in: last finishing worker assembles final results
             latest = storage.get_job(job_id) or record
+            if latest.status == "failed" or latest.stage == "cancelled":
+                client.delete(pages_key, done_key, expected_key)
+                return
             raw_map = client.hgetall(pages_key)
             assembled = [
                 PageResult.model_validate_json(raw_map[k]) for k in sorted(raw_map.keys(), key=int)
@@ -847,6 +904,88 @@ def _handle_redis_page_task(
         latest.stage = "failed"
         latest.error = f"Page {page_index} failed: {exc}"
         storage.save_job(latest)
+
+
+def recover_interrupted_jobs(settings: Settings | None = None) -> int:
+    """Mark stale ``queued``/``processing`` jobs left behind by a restart as ``failed`` (retryable)."""
+    cfg = settings or get_settings()
+    storage = JobStorage(cfg)
+    redis_client: redis.Redis | None = None
+    if cfg.queue_mode == "redis":
+        try:
+            candidate = redis.Redis.from_url(cfg.redis_url, decode_responses=True)
+            candidate.ping()
+            redis_client = candidate
+        except Exception:
+            redis_client = None
+
+    recovered = 0
+    for rec in storage.list_jobs(limit=500):
+        if rec.status not in ("queued", "processing"):
+            continue
+        if cfg.queue_mode == "redis" and redis_client is not None:
+            _, _, expected_key = _fanin_keys(rec.job_id)
+            try:
+                if redis_client.exists(expected_key):
+                    # Active fan-in state still exists in Redis; leave live worker job untouched
+                    continue
+            except Exception:
+                pass
+        rec.status = "failed"
+        rec.stage = "failed"
+        rec.error = "Interrupted by service restart — click Retry to run again."
+        storage.save_job(rec)
+        recovered += 1
+
+    if recovered:
+        logger.info("Recovered %d interrupted job(s) on startup.", recovered)
+    return recovered
+
+
+def cancel_job(job_id: str, settings: Settings | None = None) -> JobRecord:
+    """Cancel a queued or in-progress job so remaining tasks are skipped immediately."""
+    cfg = settings or get_settings()
+    storage = JobStorage(cfg)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise FileNotFoundError(f"Job not found: {job_id}")
+
+    if record.status in ("queued", "processing"):
+        record.status = "failed"
+        record.stage = "cancelled"
+        record.error = "Cancelled by user."
+        if cfg.queue_mode == "redis":
+            try:
+                client = redis.Redis.from_url(cfg.redis_url, decode_responses=True)
+                client.delete(*_fanin_keys(job_id))
+            except Exception:
+                pass
+        storage.save_job(record)
+    return record
+
+
+def retry_job(job_id: str, settings: Settings | None = None) -> JobRecord:
+    """Re-enqueue a failed or cancelled job using its persisted input files."""
+    cfg = settings or get_settings()
+    storage = JobStorage(cfg)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise FileNotFoundError(f"Job not found: {job_id}")
+
+    inputs_dir = storage.inputs_dir(job_id)
+    if not record.input_files or not all((inputs_dir / name).is_file() for name in record.input_files):
+        raise ValueError("Original input files are missing and cannot be retried.")
+
+    record.status = "queued"
+    record.stage = "queued"
+    record.progress = 0
+    record.error = None
+    record.results = []
+    record.pdf_filename = None
+    record.keep_regions = {}
+    storage.save_job(record)
+    enqueue_job(job_id, settings=cfg)
+    return record
 
 
 @celery_app.task(name="worksheet.process_job")

@@ -9,10 +9,11 @@ from typing import Literal
 
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.config import Settings, get_settings
+from app.events import stream_job_events
 from app.pipeline.feedback import FeedbackProfileStore
 from app.pipeline.s1_dewarp import load_image_with_exif, render_pdf_pages
 from app.pipeline.s5_postprocess import export_pdf_bytes, export_png_bytes, fit_to_a4_canvas
@@ -30,10 +31,12 @@ from app.schemas import (
 )
 from app.storage import JobStorage
 from app.worker.tasks import (
+    cancel_job,
     enqueue_job,
     enqueue_reprocess_job,
     ensure_fresh_job_pdf,
     propagate_keep_pattern,
+    retry_job,
 )
 
 router = APIRouter(tags=["jobs"])
@@ -255,6 +258,65 @@ def delete_job(
     if not storage.delete_job(job_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/jobs/{job_id}/events")
+async def stream_job_status_events(
+    job_id: str,
+    settings: Settings = Depends(get_settings),
+) -> StreamingResponse:
+    """Stream real-time job progress updates over Server-Sent Events (SSE)."""
+    storage = JobStorage(settings)
+    if storage.get_job(job_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    return StreamingResponse(
+        stream_job_events(job_id, settings=settings),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=JobStatusResponse)
+def cancel_existing_job(
+    job_id: str,
+    settings: Settings = Depends(get_settings),
+) -> JobStatusResponse:
+    """Cancel a queued or in-progress job so pending pages are skipped immediately."""
+    try:
+        updated = cancel_job(job_id, settings=settings)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found") from exc
+    return updated.to_status_response(api_prefix=settings.api_prefix)
+
+
+@router.post(
+    "/jobs/{job_id}/retry",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=JobStatusResponse,
+)
+def retry_existing_job(
+    job_id: str,
+    settings: Settings = Depends(get_settings),
+) -> JobStatusResponse:
+    """Re-queue a failed or interrupted job using its persisted input files."""
+    storage = JobStorage(settings)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if record.status in ("queued", "processing"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Job is already queued or processing; cancel it first before retrying.",
+        )
+    try:
+        requeued = retry_job(job_id, settings=settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return requeued.to_status_response(api_prefix=settings.api_prefix)
 
 
 @router.post(

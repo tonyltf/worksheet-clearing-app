@@ -433,3 +433,128 @@ def test_learned_feedback_profile_and_cross_page_pattern_propagation(tmp_path: P
         assert reset_resp.status_code == 200
         assert reset_resp.json()["keep_count"] == 0
         assert reset_resp.json()["erase_count"] == 0
+
+
+def test_sse_events_startup_recovery_cancel_and_retry(tmp_path: Path) -> None:
+    import json
+
+    import cv2
+
+    from app.schemas import JobRecord
+    from app.storage import JobStorage
+
+    page = np.full((600, 480, 3), 248, dtype=np.uint8)
+    cv2.putText(page, "1 + 1 =", (40, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (20, 20, 20), 2)
+    cv2.line(page, (180, 100), (240, 130), (20, 30, 220), 3)
+    page_bytes = export_png_bytes(page)
+
+    settings = Settings(
+        storage_dir=tmp_path / "storage",
+        models_dir=tmp_path / "models",
+        queue_mode="inline",
+        inpaint_backend="opencv",
+    )
+
+    # Seed an interrupted "processing" job on disk (simulating a service crash/restart)
+    storage = JobStorage(settings)
+    stuck_id = "interrupted123"
+    saved_input = storage.save_input_file(stuck_id, 1, "interrupted.png", page_bytes)
+    storage.save_job(
+        JobRecord(
+            job_id=stuck_id,
+            title="interrupted.png",
+            created_at="2026-01-01T00:00:00+00:00",
+            status="processing",
+            progress=42,
+            stage="inpainting",
+            mode="color_clean",
+            sensitivity=0.45,
+            auto_dewarp=False,
+            output_format="png",
+            input_files=[saved_input],
+        )
+    )
+
+    # Seed a queued job to verify Cancel transitions cleanly
+    cancel_id = "cancelme456"
+    saved_cancel_input = storage.save_input_file(cancel_id, 1, "cancel.png", page_bytes)
+    storage.save_job(
+        JobRecord(
+            job_id=cancel_id,
+            title="cancel.png",
+            created_at="2026-01-01T00:00:01+00:00",
+            status="completed",
+            progress=100,
+            stage="completed",
+            mode="color_clean",
+            sensitivity=0.45,
+            auto_dewarp=False,
+            output_format="png",
+            input_files=[saved_cancel_input],
+        )
+    )
+
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        # 1. FastAPI lifespan must automatically mark the interrupted job as failed & retryable
+        recovered = client.get(f"/api/v1/jobs/{stuck_id}")
+        assert recovered.status_code == 200
+        rec_payload = recovered.json()
+        assert rec_payload["status"] == "failed"
+        assert "Interrupted by service restart" in (rec_payload["error"] or "")
+
+        # 2. SSE endpoint returns 404 for missing job and streams status frames for existing job
+        assert client.get("/api/v1/jobs/doesnotexist/events").status_code == 404
+        with client.stream("GET", f"/api/v1/jobs/{stuck_id}/events") as sse_resp:
+            assert sse_resp.status_code == 200
+            assert "text/event-stream" in sse_resp.headers["content-type"]
+            body = "".join(sse_resp.iter_text())
+        assert "event: status" in body
+        data_lines = [line[6:] for line in body.splitlines() if line.startswith("data: ")]
+        assert len(data_lines) >= 1
+        assert json.loads(data_lines[-1])["status"] == "failed"
+
+        # 3. Retry re-runs the recovered job from its persisted input and completes cleanly
+        retry_resp = client.post(f"/api/v1/jobs/{stuck_id}/retry")
+        assert retry_resp.status_code == 202
+        assert retry_resp.json()["status"] == "queued"
+
+        # Stream live SSE until completion (closes automatically on terminal status)
+        live_events: list[dict] = []
+        with client.stream("GET", f"/api/v1/jobs/{stuck_id}/events") as live_sse:
+            assert live_sse.status_code == 200
+            for line in live_sse.iter_lines():
+                if line.startswith("data: "):
+                    live_events.append(json.loads(line[6:]))
+
+        assert len(live_events) >= 1
+        final_event = live_events[-1]
+        assert final_event["status"] == "completed", f"Retry failed: {final_event}"
+        assert final_event["progress"] == 100
+        assert len(final_event["results"]) == 1
+        clean_png = client.get(final_event["results"][0]["cleaned_url"])
+        assert clean_png.status_code == 200
+        assert clean_png.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # 4. Cancel marks a queued/processing job as cancelled
+        storage.save_job(
+            JobRecord(
+                job_id=cancel_id,
+                title="cancel.png",
+                created_at="2026-01-01T00:00:01+00:00",
+                status="queued",
+                progress=5,
+                stage="queued",
+                mode="color_clean",
+                sensitivity=0.45,
+                auto_dewarp=False,
+                output_format="png",
+                input_files=[saved_cancel_input],
+            )
+        )
+        cancel_resp = client.post(f"/api/v1/jobs/{cancel_id}/cancel")
+        assert cancel_resp.status_code == 200
+        cancelled = cancel_resp.json()
+        assert cancelled["status"] == "failed"
+        assert cancelled["stage"] == "cancelled"
+        assert "Cancelled" in (cancelled["error"] or "")

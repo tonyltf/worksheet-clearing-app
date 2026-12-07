@@ -8,10 +8,10 @@ Build a self-hosted web service and REST API that replicates commercial workshee
 ## 2. System Architecture
 
 ### 2.1 Components
-1. **API Gateway (`app/api/`):** FastAPI service handling image and multi-page PDF uploads, job status polling, post-upload sensitivity/mode/region reprocessing, per-page touch-up persistence, and processed PNG/PDF artifact downloads.
-2. **Worker Service (`app/worker/`):** Background worker consuming jobs from Redis (`BLPOP` or Celery) or inline thread pool, executing the 5-stage CV/ML pipeline, caching Stage 2/3 intermediates for fast re-tuning, and saving outputs to local volume/S3-compatible storage.
-3. **CV/ML Pipeline (`app/pipeline/`):** Modular Python package encapsulating each image-processing stage.
-4. **Web Client (`frontend/`):** TypeScript + React (Vite) + HTML5 Canvas studio for uploading images or multi-page PDFs, previewing before/after split sliders + mask overlays, tuning sensitivity/mode post-upload, toggling detected regions (`Erase` vs `Keep`), performing manual touch-ups (`White Eraser`, `Restore Original`, `Draw Pen`, `Add Text`), and exporting 300 DPI A4 PNGs or multi-page A4 PDFs.
+1. **API Gateway (`app/api/`):** FastAPI service handling image and multi-page PDF uploads, real-time Server-Sent Events (SSE) progress streaming (`GET /events`), job status & cancellation/retry, startup interrupted-job recovery, post-upload sensitivity/mode/region reprocessing, per-page touch-up persistence, and processed PNG/PDF artifact downloads.
+2. **Worker Service (`app/worker/`):** Background worker consuming per-page tasks from Redis (`BLPOP` or Celery) or inline thread pool, publishing live stage-by-stage updates via Redis Pub/Sub / in-process queues, executing the 5-stage CV/ML pipeline, caching Stage 2/3 intermediates for fast re-tuning, and saving outputs to persistent volume storage.
+3. **CV/ML Pipeline (`app/pipeline/`):** Modular Python package encapsulating ONNX Runtime device/provider resolution (`runtime.py`) and each image-processing stage.
+4. **Web Client (`frontend/`):** TypeScript + React (Vite) + HTML5 Canvas studio for uploading images or multi-page PDFs, streaming live SSE pipeline progress with Cancel/Retry controls, previewing before/after split sliders + mask overlays, tuning sensitivity/mode post-upload, toggling detected regions (`Erase` vs `Keep`), performing manual touch-ups (`White Eraser`, `Restore Original`, `Draw Pen`, `Add Text`), and exporting 300 DPI A4 PNGs or multi-page A4 PDFs.
 
 ### 2.2 Directory Structure
 ```text
@@ -19,23 +19,28 @@ worksheet-clearing-app/
 ├── AGENTS.md
 ├── SPEC.md
 ├── README.md
-├── Containerfile
-├── docker-compose.yml
+├── Containerfile                # CPU / generic multi-stage container build
+├── Containerfile.rocm           # AMD ROCm 7.2+ / MIGraphX container build
+├── docker-compose.yml           # Redis + API + scalable Workers stack
+├── compose.rocm.yml             # AMD ROCm GPU overlay (/dev/kfd + /dev/dri)
 ├── pyproject.toml
 ├── .agents/
 │   └── environment.json         # Repo-scoped cloud setup & auto-started terminals
 ├── scripts/
-│   └── download_models.py       # Downloads IS-Net & LaMa ONNX weights
+│   ├── download_models.py       # Downloads IS-Net & LaMa ONNX weights
+│   └── install_rocm_deps.py     # Installs Python deps in ROCm image preserving GPU ORT
 ├── app/
-│   ├── main.py                  # FastAPI entrypoint (+ /health & frontend static mount)
-│   ├── config.py                # Env settings (model paths, device, tile size, PDF DPI)
+│   ├── main.py                  # FastAPI entrypoint (lifespan recovery, /health, frontend static mount)
+│   ├── config.py                # Env/.env settings (model paths, device, MIGraphX cache, tile size, PDF DPI)
+│   ├── events.py                # Dual-mode SSE broker (Redis Pub/Sub + in-process asyncio.Queue)
 │   ├── schemas.py               # Pydantic v2 API, region, and job state models
-│   ├── storage.py               # Job metadata (Redis + disk) & artifact storage
+│   ├── storage.py               # Job metadata (Redis + disk), SSE publish hook & artifact storage
 │   ├── api/
-│   │   └── routes.py            # /jobs, /jobs/{id}, /reprocess, /touchup, /files, /result, /export/a4
+│   │   └── routes.py            # /jobs, /events, /cancel, /retry, /reprocess, /propagate-keep, /touchup, /files, /result, /export/a4
 │   ├── worker/
-│   │   └── tasks.py             # Async queue consumer + fast Stage 4+5 reprocess_job
+│   │   └── tasks.py             # Async queue consumer, startup recovery, cancel/retry, fast Stage 4+5 reprocess_job
 │   └── pipeline/
+│       ├── runtime.py           # ONNX Runtime provider selection (MIGraphX/ROCm/CUDA/DirectML/CPU) & safe fallback
 │       ├── orchestrator.py      # Deterministic end-to-end 5-stage pipeline runner
 │       ├── s1_dewarp.py         # EXIF orient, 300 DPI PDF rasterization, quad detection & homography
 │       ├── s2_illumination.py   # Shadow & paper-tint normalization (diagram-preserving)
@@ -45,7 +50,7 @@ worksheet-clearing-app/
 │       └── feedback.py          # Persistent Keep/Erase visual signature learning & cross-page pattern matching
 ├── frontend/                    # React + TypeScript + Vite Web Studio
 ├── models/                      # Pretrained weights (segment_isnet.onnx, lama_fp32.onnx)
-└── tests/                       # Pytest suite (41 unit & integration tests)
+└── tests/                       # Pytest suite (43 unit & integration tests)
 ```
 
 ---
@@ -135,6 +140,14 @@ worksheet-clearing-app/
 }
 ```
 
+### `GET /api/v1/jobs/{job_id}/events` (Server-Sent Events)
+- **Response (`200 OK`, `text/event-stream`):** Immediately emits the current `JobStatusResponse` as `event: status\ndata: <json>\n\n`, then streams live stage/progress updates via Redis Pub/Sub (`worksheet:events:{job_id}` in `redis` mode) or in-process `asyncio.Queue` (`inline` mode), with `: keepalive` heartbeats every `15 s`, and closes automatically once `status` reaches `"completed"` or `"failed"`.
+
+### `POST /api/v1/jobs/{job_id}/cancel` & `POST /api/v1/jobs/{job_id}/retry`
+- `POST /api/v1/jobs/{job_id}/cancel`: Marks a `queued`/`processing` job as `status="failed"`, `stage="cancelled"`, clears Redis fan-in state, and publishes an SSE update so remaining queued page tasks skip immediately.
+- `POST /api/v1/jobs/{job_id}/retry` (`202 Accepted`): Validates that the job's persisted input files exist on disk, resets state to `queued`, and re-enqueues processing.
+- **Startup Recovery:** On FastAPI startup (`lifespan`), `recover_interrupted_jobs()` scans persisted `storage/*/job.json` records and marks stale `queued`/`processing` jobs left behind by a restart/crash as `failed` (`"Interrupted by service restart — click Retry to run again."`), leaving active Redis fan-in jobs untouched.
+
 ### `POST /api/v1/jobs/{job_id}/reprocess`
 - **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched), `learn_feedback` (`bool`, default `true` — records selective Keep/Erase choices into `feedback_profile.json`), and optional `page` (`1`-indexed integer to update **only that single page**, or omitted to update all pages in parallel).
 - **Response (`202 Accepted`):** Updated `JobStatusResponse` (reuses cached Stage 2 & 3 intermediates, skips Stages 1–3, runs instant cached compositing when sensitivity did not change, and increments `revision` on completion).
@@ -162,7 +175,7 @@ worksheet-clearing-app/
 ---
 
 ## 5. Verification & Acceptance Criteria
-1. **Unit Tests (`pytest`):** All 5 pipeline stages + feedback learning pass isolated unit tests on synthetic fixtures (angled page, shadow gradient, colored diagrams, printed text, 2 px horizontal underlines, red/blue/pencil strokes, 300 DPI multi-page PDF rasterization, printed-rule guard, hysteresis completion, region keep/erase filtering, contrastive auto-keep matching, and profile persistence).
+1. **Unit Tests (`pytest`):** All 5 pipeline stages, ONNX Runtime provider resolution, and feedback learning pass isolated unit tests on synthetic fixtures (angled page, shadow gradient, colored diagrams, printed text, 2 px horizontal underlines, red/blue/pencil strokes, 300 DPI multi-page PDF rasterization, printed-rule guard, hysteresis completion, region keep/erase filtering, contrastive auto-keep matching, and profile persistence).
 2. **Line Continuity Check:** On a synthetic test image where a handwritten stroke crosses a 2 px black horizontal underline, PSNR exceeds `30 dB` and SSIM exceeds `0.92` on both real ONNX LaMa and the OpenCV fallback.
-3. **API & Worker Integration Tests:** 2-page image batch upload, multi-page PDF upload, post-upload `/reprocess` (`sensitivity`, `mode`, `keep_regions`), `/pages/{page}/propagate-keep`, `/feedback` GET/DELETE, `/pages/{page}/touchup` persistence, PNG/PDF downloads, and live Redis queue worker execution all pass.
+3. **API & Worker Integration Tests:** 2-page image batch upload, multi-page PDF upload, SSE `/events` live progress stream, startup interrupted-job recovery, `/cancel`, `/retry`, post-upload `/reprocess` (`sensitivity`, `mode`, `keep_regions`), `/pages/{page}/propagate-keep`, `/feedback` GET/DELETE, `/pages/{page}/touchup` persistence, PNG/PDF downloads, and live Redis queue worker execution all pass.
 4. **Browser Verification:** Upload a worksheet in the Web UI, verify split-screen comparison slider & mask overlay, test manual canvas touch-up tools, and verify 300 DPI A4 PNG download.

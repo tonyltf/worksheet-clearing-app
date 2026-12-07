@@ -224,6 +224,61 @@ export async function fetchJobStatus(jobId: string): Promise<JobStatusResponse> 
   return res.json();
 }
 
+export async function cancelClearingJob(jobId: string): Promise<JobStatusResponse> {
+  const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Cancel failed (${res.status}): ${detail}`);
+  }
+  return res.json();
+}
+
+export async function retryClearingJob(jobId: string): Promise<JobStatusResponse> {
+  const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Retry failed (${res.status}): ${detail}`);
+  }
+  return res.json();
+}
+
+export function subscribeJobStatus(
+  jobId: string,
+  onUpdate: (status: JobStatusResponse) => void,
+  onFallbackError?: () => void,
+): () => void {
+  const url = `/api/v1/jobs/${encodeURIComponent(jobId)}/events`;
+  const source = new EventSource(url);
+
+  const handleStatusEvent = (event: MessageEvent<string>) => {
+    try {
+      const parsed = JSON.parse(event.data) as JobStatusResponse;
+      onUpdate(parsed);
+      if (parsed.status === 'completed' || parsed.status === 'failed') {
+        source.close();
+      }
+    } catch {
+      // Ignore malformed SSE payload
+    }
+  };
+
+  source.addEventListener('status', handleStatusEvent as EventListener);
+  source.onerror = () => {
+    if (onFallbackError) {
+      onFallbackError();
+    }
+  };
+
+  return () => {
+    source.removeEventListener('status', handleStatusEvent as EventListener);
+    source.close();
+  };
+}
+
 export async function exportCanvasToA4(
   canvasBlob: Blob,
   format: OutputFormat,

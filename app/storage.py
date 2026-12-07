@@ -72,6 +72,10 @@ class JobStorage:
         if client is not None:
             client.set(f"worksheet:job:{record.job_id}", payload)
 
+        from app.events import publish_job_status
+
+        publish_job_status(record, self.settings, redis_client=client)
+
     def get_job(self, job_id: str) -> JobRecord | None:
         if not SAFE_FILENAME_RE.match(job_id):
             return None

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
+  cancelClearingJob,
   createClearingJob,
   deleteJobRecord,
   exportCanvasToA4,
@@ -10,7 +11,9 @@ import {
   propagateKeepPattern,
   reprocessClearingJob,
   resetFeedbackProfile,
+  retryClearingJob,
   savePageTouchup,
+  subscribeJobStatus,
   type FeedbackStatsResponse,
   type HealthResponse,
   type JobStatusResponse,
@@ -110,6 +113,8 @@ export function App() {
   const [reprocessing, setReprocessing] = useState<boolean>(false);
   const [propagating, setPropagating] = useState<boolean>(false);
   const [propagateNotice, setPropagateNotice] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState<boolean>(false);
+  const [retrying, setRetrying] = useState<boolean>(false);
 
   // Export margin (0mm default avoids double borders on already-A4 flatbed scans)
   const [exportMarginMm, setExportMarginMm] = useState<number>(0);
@@ -152,6 +157,8 @@ export function App() {
     setReprocessing(false);
     setPropagating(false);
     setPropagateNotice(null);
+    setCancelling(false);
+    setRetrying(false);
     try {
       const loaded = await fetchJobStatus(jobId);
       setJob(loaded);
@@ -179,35 +186,73 @@ export function App() {
     }
   }, [refreshHistory, refreshFeedbackStats, handleOpenJob]);
 
+  const activeStreamJobId =
+    job && (job.status === 'queued' || job.status === 'processing') ? job.job_id : null;
+
   useEffect(() => {
-    if (!job || job.status === 'completed' || job.status === 'failed') {
+    if (!activeStreamJobId) {
       return;
     }
 
-    const timer = window.setInterval(async () => {
-      try {
-        const updated = await fetchJobStatus(job.job_id);
-        setJob(updated);
-        if (updated.status === 'completed') {
-          setReprocessing(false);
-          setTuneSensitivity(updated.sensitivity);
-          setTuneMode(updated.mode);
-          setKeepRegionsMap(buildKeepMapFromJob(updated));
-          refreshHistory();
-          refreshFeedbackStats();
-        } else if (updated.status === 'failed') {
-          setReprocessing(false);
-          setError(updated.error || 'Processing failed.');
-          refreshHistory();
-        }
-      } catch (err) {
-        setReprocessing(false);
-        setError(err instanceof Error ? err.message : 'Lost connection while polling job.');
-      }
-    }, 200);
+    let closed = false;
+    let fallbackTimer: number | null = null;
 
-    return () => window.clearInterval(timer);
-  }, [job, refreshHistory, refreshFeedbackStats]);
+    const clearFallback = () => {
+      if (fallbackTimer !== null) {
+        window.clearInterval(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+
+    const applyUpdate = (updated: JobStatusResponse) => {
+      if (closed) return;
+      setJob(updated);
+      if (updated.status === 'completed') {
+        clearFallback();
+        setReprocessing(false);
+        setCancelling(false);
+        setRetrying(false);
+        setTuneSensitivity(updated.sensitivity);
+        setTuneMode(updated.mode);
+        setKeepRegionsMap(buildKeepMapFromJob(updated));
+        refreshHistory();
+        refreshFeedbackStats();
+      } else if (updated.status === 'failed') {
+        clearFallback();
+        setReprocessing(false);
+        setCancelling(false);
+        setRetrying(false);
+        refreshHistory();
+      }
+    };
+
+    const startFallbackPoll = () => {
+      if (closed || fallbackTimer !== null) return;
+      fallbackTimer = window.setInterval(async () => {
+        try {
+          const updated = await fetchJobStatus(activeStreamJobId);
+          applyUpdate(updated);
+        } catch {
+          // Keep retrying gently while service restarts or reconnects
+        }
+      }, 2500);
+    };
+
+    const unsubscribe = subscribeJobStatus(
+      activeStreamJobId,
+      (updated) => {
+        clearFallback();
+        applyUpdate(updated);
+      },
+      startFallbackPoll,
+    );
+
+    return () => {
+      closed = true;
+      clearFallback();
+      unsubscribe();
+    };
+  }, [activeStreamJobId, refreshHistory, refreshFeedbackStats]);
 
   const handleResetFeedback = async () => {
     if (resettingFeedback) return;
@@ -358,6 +403,41 @@ export function App() {
     }
   };
 
+  const handleCancelJob = async () => {
+    if (!job || cancelling) return;
+    setCancelling(true);
+    setError(null);
+    try {
+      const updated = await cancelClearingJob(job.job_id);
+      setJob(updated);
+      setReprocessing(false);
+      refreshHistory();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to cancel job.');
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const handleRetryJob = async () => {
+    if (!job || retrying) return;
+    setRetrying(true);
+    setError(null);
+    setActivePageIndex(0);
+    setViewerTab('compare');
+    setTouchupStrokes(0);
+    setPropagateNotice(null);
+    try {
+      const updated = await retryClearingJob(job.job_id);
+      setJob(updated);
+      refreshHistory();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to retry job.');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
   const handleReset = () => {
     setJob(null);
     setFiles([]);
@@ -368,6 +448,8 @@ export function App() {
     setReprocessing(false);
     setPropagating(false);
     setPropagateNotice(null);
+    setCancelling(false);
+    setRetrying(false);
     setKeepRegionsMap({});
     syncUrlJobId(null);
     refreshHistory();
@@ -760,7 +842,42 @@ export function App() {
               stage={job.stage}
               progress={job.progress}
               pageCount={job.page_count}
+              cancelling={cancelling}
+              onCancel={handleCancelJob}
             />
+          </section>
+        )}
+
+        {job && job.status === 'failed' && (
+          <section className="paper-sheet failed-job-panel" id="failed-job-panel" role="alert">
+            <div className="failed-job-copy">
+              <h2 className="failed-job-title">
+                {job.stage === 'cancelled'
+                  ? `Cancelled: ${job.title}`
+                  : `Processing Stopped: ${job.title}`}
+              </h2>
+              <p className="failed-job-reason">
+                {job.error || 'Processing did not complete. You can retry with the saved scan.'}
+              </p>
+            </div>
+            <div className="failed-job-actions">
+              <button
+                id="retry-job-btn"
+                type="button"
+                className="btn btn-primary"
+                disabled={retrying}
+                onClick={handleRetryJob}
+              >
+                {retrying ? 'Retrying…' : 'Retry Job'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleReset}
+              >
+                Back to History
+              </button>
+            </div>
           </section>
         )}
 
