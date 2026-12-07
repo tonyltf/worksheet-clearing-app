@@ -105,7 +105,7 @@ Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
 # 2. Build Containerfile.rocm (official rocm/onnxruntime ROCm 7.2.2 + MIGraphX) & attach /dev/kfd + /dev/dri:
 podman compose -f docker-compose.yml -f compose.rocm.yml up --build
 ```
-*(In ROCm 7.2 / ONNX Runtime 1.23+, AMD uses `MIGraphXExecutionProvider`; `DEVICE=rocm` activates it automatically and caches compiled `.mxr` graphs under `/data/storage/.migraphx_cache` so restarts stay fast. Optional `HSA_OVERRIDE_GFX_VERSION=...` in `.env` is forwarded automatically. On Docker Engine, swap `keep-groups` in `compose.rocm.yml` for `video` and `render`.)*
+*(In ROCm 7.2 / ONNX Runtime 1.23+, AMD uses `MIGraphXExecutionProvider`; `DEVICE=rocm` activates it automatically and caches compiled `.mxr` graphs under `/data/storage/.migraphx_cache` so restarts stay fast. Optional `HSA_OVERRIDE_GFX_VERSION=...` in `.env` is forwarded automatically. `compose.rocm.yml` uses the OCI annotation `run.oci.keep_original_groups=1` so it works cleanly with both `docker-compose` on Podman's socket and `podman-compose`.)*
 
 *Option B — Native host `.venv`:*
 ```bash

@@ -7,8 +7,13 @@
 #   podman compose -f docker-compose.yml -f compose.rocm.yml up --build
 #
 # Notes:
-# - Ensure your host user belongs to the `video` and `render` groups (`groups` / `usermod -aG video,render $USER`).
-# - `group_add: [keep-groups]` is for rootless Podman (crun); on Docker Engine replace with `[video, render]`.
+# - Ensure your host user belongs to `video` and `render` (`groups` / `sudo usermod -aG video,render $USER`).
+# - Uses OCI annotation `run.oci.keep_original_groups=1` instead of Podman-CLI-only `group_add: [keep-groups]`
+#   so it works cleanly whether `podman compose` delegates to `docker-compose` or `podman-compose`.
+#   (If your Compose plugin strips `annotations` and `/dev/kfd` gets EACCES in rootless Podman, add
+#    `annotations = ["run.oci.keep_original_groups=1"]` under `[containers]` in ~/.config/containers/containers.conf
+#    or install native `podman-compose`.)
+# - On rootful Docker Engine (non-Podman), you may additionally add `group_add: [video, render]`.
 # - `label=disable` allows Fedora SELinux hosts to access /dev/kfd and ./models out of the box
 #   (alternatively run `sudo setsebool -P container_use_devices 1` and remove `label=disable`).
 # - Optional .env variables automatically forwarded into containers:
@@ -31,8 +36,8 @@ services:
     devices:
       - /dev/kfd:/dev/kfd
       - /dev/dri:/dev/dri
-    group_add:
-      - keep-groups
+    annotations:
+      run.oci.keep_original_groups: "1"
     security_opt:
       - seccomp=unconfined
       - label=disable
@@ -53,8 +58,8 @@ services:
     devices:
       - /dev/kfd:/dev/kfd
       - /dev/dri:/dev/dri
-    group_add:
-      - keep-groups
+    annotations:
+      run.oci.keep_original_groups: "1"
     security_opt:
       - seccomp=unconfined
       - label=disable
