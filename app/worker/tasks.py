@@ -19,6 +19,7 @@ from app.pipeline.orchestrator import ProgressCallback, WorksheetPipeline
 from app.pipeline.s1_dewarp import load_image_with_exif
 from app.pipeline.s4_inpaint import (
     apply_keep_regions,
+    composite_keep_regions,
     extract_mask_regions,
     inpaint_worksheet,
     refine_mask,
@@ -77,6 +78,23 @@ def _build_job_pdf(job_id: str, total_pages: int, storage: JobStorage) -> str | 
     return pdf_name
 
 
+def ensure_fresh_job_pdf(job_id: str, total_pages: int, storage: JobStorage) -> str | None:
+    """Return path filename to an up-to-date cleaned_worksheet.pdf, rebuilding lazily if stale."""
+    pdf_name = "cleaned_worksheet.pdf"
+    pdf_path = storage.resolve_output_file(job_id, pdf_name)
+    needs_rebuild = pdf_path is None
+    if pdf_path is not None:
+        pdf_mtime = pdf_path.stat().st_mtime
+        for idx in range(1, total_pages + 1):
+            clean_path = storage.resolve_output_file(job_id, f"page_{idx}_clean.png")
+            if clean_path is not None and clean_path.stat().st_mtime > pdf_mtime:
+                needs_rebuild = True
+                break
+    if needs_rebuild:
+        return _build_job_pdf(job_id, total_pages, storage)
+    return pdf_name
+
+
 def process_single_page(
     job_id: str,
     page_index: int,
@@ -108,6 +126,7 @@ def process_single_page(
     prob_name = f"page_{page_index}_prob.png"
     printed_name = f"page_{page_index}_printed.png"
     labels_name = f"page_{page_index}_region_labels.png"
+    full_inpainted_name = f"page_{page_index}_full_inpainted.png"
 
     region_dicts, label_map = extract_mask_regions(page_result.dilated_mask)
     regions = [DetectedRegion.model_validate(item) for item in region_dicts]
@@ -118,6 +137,7 @@ def process_single_page(
     storage.save_output_bytes(job_id, norm_name, export_png_bytes(page_result.normalized_bgr))
     storage.save_output_bytes(job_id, prob_name, export_png_bytes(page_result.prob_mask))
     storage.save_output_bytes(job_id, labels_name, _encode_u16_png(label_map))
+    storage.save_output_bytes(job_id, full_inpainted_name, export_png_bytes(page_result.inpainted_bgr))
     if page_result.printed_mask is not None:
         storage.save_output_bytes(job_id, printed_name, export_png_bytes(page_result.printed_mask))
 
@@ -141,7 +161,12 @@ def reprocess_single_page(
     settings: Settings,
     pipeline: WorksheetPipeline,
 ) -> PageResult:
-    """Re-run Stages 4 & 5 on a single 1-indexed page using cached Stage 2 & 3 intermediates."""
+    """Re-run Stages 4 & 5 on a single 1-indexed page using cached Stage 2 & 3 intermediates.
+
+    When only region Keep/Erase selections or output mode change (``not sensitivity_changed``),
+    reuses the cached ``page_{i}_full_inpainted.png`` via instant compositing instead of
+    re-running LaMa ONNX inference.
+    """
     storage = JobStorage(settings)
     norm_path = storage.resolve_output_file(job_id, f"page_{page_index}_norm.png")
     prob_path = storage.resolve_output_file(job_id, f"page_{page_index}_prob.png")
@@ -158,6 +183,8 @@ def reprocess_single_page(
         cv2.imread(str(printed_path), cv2.IMREAD_GRAYSCALE) if printed_path is not None else None
     )
     labels_path = storage.resolve_output_file(job_id, f"page_{page_index}_region_labels.png")
+    full_inpainted_name = f"page_{page_index}_full_inpainted.png"
+    full_inpainted_path = storage.resolve_output_file(job_id, full_inpainted_name)
 
     keep_ids_for_page = set(record.keep_regions.get(page_index, []))
 
@@ -202,14 +229,30 @@ def reprocess_single_page(
 
     effective_mask = apply_keep_regions(full_dilated_mask, label_map, keep_ids_for_page)
 
-    inpainted, _ = inpaint_worksheet(
-        norm_bgr,
-        effective_mask,
-        threshold=record.sensitivity,
-        dilation_iterations=settings.dilation_iterations,
-        backend=pipeline.inpaint_backend,
-        mask_is_binary=True,
-    )
+    # Fast path: when sensitivity did not change and cached full_inpainted image is present,
+    # composite kept regions back from norm_bgr in ~40ms without re-running LaMa ONNX!
+    full_inpainted_bgr: np.ndarray | None = None
+    if not sensitivity_changed and full_inpainted_path is not None:
+        loaded_inp = cv2.imread(str(full_inpainted_path), cv2.IMREAD_COLOR)
+        if loaded_inp is not None and loaded_inp.shape == norm_bgr.shape:
+            full_inpainted_bgr = loaded_inp
+
+    if full_inpainted_bgr is not None:
+        inpainted = composite_keep_regions(norm_bgr, full_inpainted_bgr, label_map, keep_ids_for_page)
+    else:
+        # Compute full inpainting (all regions erased) and cache it so future Keep/Erase toggles
+        # and Color/B&W switches on this sensitivity are instant.
+        full_inpainted_bgr, _ = inpaint_worksheet(
+            norm_bgr,
+            full_dilated_mask,
+            threshold=record.sensitivity,
+            dilation_iterations=settings.dilation_iterations,
+            backend=pipeline.inpaint_backend,
+            mask_is_binary=True,
+        )
+        storage.save_output_bytes(job_id, full_inpainted_name, export_png_bytes(full_inpainted_bgr))
+        inpainted = composite_keep_regions(norm_bgr, full_inpainted_bgr, label_map, keep_ids_for_page)
+
     cleaned = postprocess_worksheet(
         inpainted,
         mode=record.mode,
@@ -337,6 +380,7 @@ def reprocess_job(
     page: int | None = None,
     settings: Settings | None = None,
     pipeline: WorksheetPipeline | None = None,
+    sensitivity_changed: bool | None = None,
 ) -> JobRecord:
     """Fast post-upload re-tuning for a single page or all pages (parallel in inline mode)."""
     cfg = settings or get_settings()
@@ -346,7 +390,8 @@ def reprocess_job(
         raise FileNotFoundError(f"Job not found: {job_id}")
 
     prev_sensitivity = record.sensitivity
-    sensitivity_changed = sensitivity is not None and abs(sensitivity - prev_sensitivity) > 1e-4
+    if sensitivity_changed is None:
+        sensitivity_changed = sensitivity is not None and abs(sensitivity - prev_sensitivity) > 1e-4
 
     if sensitivity is not None:
         record.sensitivity = sensitivity
@@ -387,7 +432,8 @@ def reprocess_job(
                 record.results = [results_by_page[k] for k in sorted(results_by_page)]
                 storage.save_job(record)
         else:
-            _ = active_pipeline.inpaint_backend
+            if sensitivity_changed:
+                _ = active_pipeline.inpaint_backend
             state_lock = threading.Lock()
             done_count = 0
 
@@ -416,10 +462,9 @@ def reprocess_job(
                         storage.save_job(record)
 
         if record.output_format == "pdf":
-            record.stage = "exporting_pdf"
-            record.progress = 98
-            storage.save_job(record)
-            record.pdf_filename = _build_job_pdf(job_id, total_pages, storage)
+            # PDF is refreshed lazily on download via ensure_fresh_job_pdf() so re-applying
+            # region Keep/Erase selections on a multi-page PDF stays instant.
+            record.pdf_filename = "cleaned_worksheet.pdf"
 
         record.revision += 1
         record.status = "completed"
@@ -517,7 +562,7 @@ def _handle_redis_page_task(
         expected_count = int(expected_raw) if expected_raw is not None else len(record.input_files)
 
         if done_count >= expected_count:
-            # Atomic fan-in: last finishing worker assembles final results + PDF
+            # Atomic fan-in: last finishing worker assembles final results
             latest = storage.get_job(job_id) or record
             raw_map = client.hgetall(pages_key)
             assembled = [
@@ -525,7 +570,10 @@ def _handle_redis_page_task(
             ]
             latest.results = assembled
             if latest.output_format == "pdf":
-                latest.pdf_filename = _build_job_pdf(job_id, len(latest.input_files), storage)
+                if kind == "page_reprocess":
+                    latest.pdf_filename = "cleaned_worksheet.pdf"
+                else:
+                    latest.pdf_filename = _build_job_pdf(job_id, len(latest.input_files), storage)
             if kind == "page_reprocess":
                 latest.revision += 1
             latest.status = "completed"
@@ -600,7 +648,16 @@ def enqueue_reprocess_job(
         )
         return None
     return _INLINE_EXECUTOR.submit(
-        reprocess_job, job_id, sensitivity, mode, output_format, keep_regions, page, cfg
+        reprocess_job,
+        job_id,
+        sensitivity,
+        mode,
+        output_format,
+        keep_regions,
+        page,
+        cfg,
+        None,
+        sensitivity_changed,
     )
 
 

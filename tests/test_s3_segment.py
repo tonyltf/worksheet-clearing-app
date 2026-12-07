@@ -134,3 +134,27 @@ def test_isnet_onnx_segments_handwriting_and_preserves_printed_text(
     px1, py1, px2, py2 = regions["printed_text"]
     printed_crop = prob_mask[py1:py2, px1:px2]
     assert float((printed_crop >= 115).mean()) < 0.05
+
+
+def test_printed_graphic_zones_protect_colored_illustrations_and_pastel_panels() -> None:
+    import cv2
+
+    from app.pipeline.s3_segment import detect_printed_graphic_zones
+
+    img = np.full((600, 600, 3), 252, dtype=np.uint8)
+    # Light-green pastel container panel with a solid red cartoon block inside
+    cv2.rectangle(img, (40, 40), (320, 260), (218, 240, 218), thickness=-1)
+    cv2.rectangle(img, (90, 90), (170, 180), (45, 55, 200), thickness=-1)
+    # White answer box cutout inside a cyan equation banner
+    cv2.rectangle(img, (40, 310), (540, 410), (235, 232, 205), thickness=-1)
+    cv2.rectangle(img, (80, 330), (180, 390), (255, 255, 255), thickness=-1)
+    # Thin red teacher checkmark on white paper (must NOT be flagged as solid illustration)
+    cv2.line(img, (380, 500), (420, 540), (40, 40, 220), thickness=3)
+    cv2.line(img, (420, 540), (510, 440), (40, 40, 220), thickness=3)
+
+    solid_ill, pastel_panel = detect_printed_graphic_zones(img)
+    assert solid_ill[135, 130] == 255, "Solid red illustration block must be protected"
+    assert pastel_panel[60, 60] == 255, "Pastel green panel must be detected"
+    assert pastel_panel[360, 130] == 0, "White answer box cutout inside cyan banner must stay open"
+    assert solid_ill[520, 400] == 0, "Thin red teacher checkmark must NOT be treated as solid artwork"
+    assert pastel_panel[520, 400] == 0

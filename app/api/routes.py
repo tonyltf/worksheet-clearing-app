@@ -25,7 +25,7 @@ from app.schemas import (
     OutputMode,
 )
 from app.storage import JobStorage
-from app.worker.tasks import enqueue_job, enqueue_reprocess_job
+from app.worker.tasks import enqueue_job, enqueue_reprocess_job, ensure_fresh_job_pdf
 
 router = APIRouter(tags=["jobs"])
 
@@ -289,6 +289,34 @@ def reprocess_existing_job(
     record.error = None
     storage.save_job(record)
 
+    target_pages = (
+        [payload.page] if payload.page is not None else list(range(1, len(record.input_files) + 1))
+    )
+    can_fast_composite = (
+        not sensitivity_changed
+        and settings.queue_mode == "inline"
+        and len(target_pages) <= 4
+        and all(
+            storage.resolve_output_file(job_id, f"page_{p}_full_inpainted.png") is not None
+            and storage.resolve_output_file(job_id, f"page_{p}_region_labels.png") is not None
+            for p in target_pages
+        )
+    )
+    if can_fast_composite:
+        from app.worker.tasks import reprocess_job
+
+        updated_record = reprocess_job(
+            job_id=job_id,
+            sensitivity=payload.sensitivity,
+            mode=payload.mode,
+            output_format=payload.output_format,
+            keep_regions=payload.keep_regions,
+            page=payload.page,
+            settings=settings,
+            sensitivity_changed=False,
+        )
+        return updated_record.to_status_response(api_prefix=settings.api_prefix)
+
     enqueue_reprocess_job(
         job_id=job_id,
         sensitivity=payload.sensitivity,
@@ -310,6 +338,11 @@ def get_job_artifact_file(
 ) -> FileResponse:
     """Serve an individual generated PNG or PDF artifact for a job."""
     storage = JobStorage(settings)
+    if filename == "cleaned_worksheet.pdf":
+        record = storage.get_job(job_id)
+        if record is not None:
+            ensure_fresh_job_pdf(job_id, max(1, len(record.input_files)), storage)
+
     artifact_path = storage.resolve_output_file(job_id, filename)
     if artifact_path is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
@@ -342,6 +375,7 @@ def download_job_result(
 
     if target_format == "pdf":
         if record.pdf_filename and not fit_a4:
+            ensure_fresh_job_pdf(job_id, max(1, len(record.input_files)), storage)
             pdf_path = storage.resolve_output_file(job_id, record.pdf_filename)
             if pdf_path is not None:
                 return FileResponse(
@@ -449,18 +483,7 @@ async def save_page_touchup(
     img_bgr = load_image_with_exif(data)
     storage.save_output_bytes(job_id, f"page_{page}_clean.png", export_png_bytes(img_bgr))
 
-    # Refresh cached multi-page PDF if one exists
-    if record.pdf_filename:
-        pages_bgr = []
-        for idx in range(1, len(record.results) + 1):
-            p = storage.resolve_output_file(job_id, f"page_{idx}_clean.png")
-            if p is not None:
-                loaded = cv2.imread(str(p), cv2.IMREAD_COLOR)
-                if loaded is not None:
-                    pages_bgr.append(loaded)
-        if pages_bgr:
-            storage.save_output_bytes(job_id, record.pdf_filename, export_pdf_bytes(pages_bgr))
-
+    # Multi-page PDF is refreshed lazily on download via ensure_fresh_job_pdf()
     record.revision += 1
     storage.save_job(record)
     return record.to_status_response(api_prefix=settings.api_prefix)

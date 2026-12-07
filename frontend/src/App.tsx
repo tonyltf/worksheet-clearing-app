@@ -181,7 +181,7 @@ export function App() {
         setReprocessing(false);
         setError(err instanceof Error ? err.message : 'Lost connection while polling job.');
       }
-    }, 350);
+    }, 200);
 
     return () => window.clearInterval(timer);
   }, [job, refreshHistory]);
@@ -256,6 +256,16 @@ export function App() {
         page: targetPage,
       });
       setJob(updated);
+      if (updated.status === 'completed') {
+        setReprocessing(false);
+        setTuneSensitivity(updated.sensitivity);
+        setTuneMode(updated.mode);
+        setKeepRegionsMap(buildKeepMapFromJob(updated));
+        refreshHistory();
+      } else if (updated.status === 'failed') {
+        setReprocessing(false);
+        setError(updated.error || 'Reprocessing failed.');
+      }
     } catch (err) {
       setReprocessing(false);
       setError(err instanceof Error ? err.message : 'Failed to re-apply settings.');
@@ -792,7 +802,9 @@ export function App() {
               {viewerTab === 'regions' && (
                 <RegionSelector
                   originalUrl={activePage.original_url}
+                  maskUrl={activePage.mask_url}
                   pageNumber={activePage.page}
+                  totalPages={job.results.length}
                   imageWidth={activePage.image_width}
                   imageHeight={activePage.image_height}
                   regions={activePage.regions}

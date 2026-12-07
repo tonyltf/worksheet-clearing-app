@@ -119,37 +119,70 @@ def test_two_page_batch_upload_and_pdf_png_artifacts(
         assert export_resp.headers["content-type"] == "image/png"
         assert export_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
 
-        # Verify post-upload sensitivity & mode re-tuning via /reprocess
+        # Verify post-upload sensitivity & mode re-tuning via /reprocess actually recomputes mask
+        import cv2
+
+        mask_v1 = cv2.imdecode(
+            np.frombuffer(client.get(done["results"][0]["mask_url"]).content, np.uint8),
+            cv2.IMREAD_GRAYSCALE,
+        )
+        assert mask_v1 is not None
+
         reproc_resp = client.post(
             f"/api/v1/jobs/{job_id}/reprocess",
-            json={"sensitivity": 0.30, "mode": "bw_print"},
+            json={"sensitivity": 0.20, "mode": "bw_print"},
         )
         assert reproc_resp.status_code == 202
         reproc_done = _wait_for_completion(client, job_id)
         assert reproc_done["status"] == "completed"
         assert reproc_done["revision"] == 2
-        assert reproc_done["sensitivity"] == 0.30
+        assert reproc_done["sensitivity"] == 0.20
         assert reproc_done["mode"] == "bw_print"
         assert "?v=2" in reproc_done["results"][0]["cleaned_url"]
 
-        clean_v2 = client.get(reproc_done["results"][0]["cleaned_url"])
-        assert clean_v2.status_code == 200
-        assert clean_v2.content[:8] == b"\x89PNG\r\n\x1a\n"
+        mask_v2 = cv2.imdecode(
+            np.frombuffer(client.get(reproc_done["results"][0]["mask_url"]).content, np.uint8),
+            cv2.IMREAD_GRAYSCALE,
+        )
+        assert mask_v2 is not None
+        assert int(np.count_nonzero(mask_v2)) >= int(np.count_nonzero(mask_v1))
 
-        # Verify detected regions are exposed and can be selectively toggled to KEEP
-        p1_regions = reproc_done["results"][0]["regions"]
+        # Raising sensitivity to 0.85 must genuinely shrink masked pixels (inline reprocess fix)
+        reproc_hi = client.post(
+            f"/api/v1/jobs/{job_id}/reprocess",
+            json={"sensitivity": 0.85, "page": 1},
+        )
+        assert reproc_hi.status_code == 202
+        hi_done = _wait_for_completion(client, job_id)
+        assert hi_done["status"] == "completed"
+        assert hi_done["revision"] == 3
+        mask_v3 = cv2.imdecode(
+            np.frombuffer(client.get(hi_done["results"][0]["mask_url"]).content, np.uint8),
+            cv2.IMREAD_GRAYSCALE,
+        )
+        assert mask_v3 is not None
+        assert int(np.count_nonzero(mask_v3)) < int(np.count_nonzero(mask_v2))
+
+        clean_v3 = client.get(hi_done["results"][0]["cleaned_url"])
+        assert clean_v3.status_code == 200
+        assert clean_v3.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Verify detected regions can be selectively toggled to KEEP via instant compositing fast-path
+        p1_regions = hi_done["results"][0]["regions"]
         assert len(p1_regions) >= 1
         first_region_id = p1_regions[0]["id"]
 
         keep_resp = client.post(
             f"/api/v1/jobs/{job_id}/reprocess",
-            json={"keep_regions": {1: [first_region_id]}},
+            json={"keep_regions": {1: [first_region_id]}, "page": 1},
         )
         assert keep_resp.status_code == 202
-        keep_done = _wait_for_completion(client, job_id)
-        assert keep_done["status"] == "completed"
-        assert keep_done["revision"] == 3
-        updated_first = next(r for r in keep_done["results"][0]["regions"] if r["id"] == first_region_id)
+        keep_payload = keep_resp.json()
+        assert keep_payload["status"] == "completed"
+        assert keep_payload["revision"] == 4
+        updated_first = next(
+            r for r in keep_payload["results"][0]["regions"] if r["id"] == first_region_id
+        )
         assert updated_first["action"] == "keep"
 
 

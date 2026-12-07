@@ -962,6 +962,20 @@ body {
   user-select: none;
 }
 
+.region-exact-mask {
+  position: absolute;
+  inset: 0;
+  opacity: 0.4;
+  mix-blend-mode: multiply;
+  filter: sepia(1) hue-rotate(-50deg) saturate(6);
+  pointer-events: none;
+}
+
+.checkbox-pill-compact {
+  padding: 0.24rem 0.6rem;
+  font-size: 0.78rem;
+}
+
 .region-overlay-layer {
   position: absolute;
   inset: 0;
@@ -976,24 +990,24 @@ body {
 }
 
 .region-box.erase {
-  background: rgba(198, 72, 47, 0.18);
-  border: 2px dashed rgba(198, 72, 47, 0.9);
+  background: rgba(198, 72, 47, 0.08);
+  border: 2px dashed rgba(198, 72, 47, 0.88);
 }
 
 .region-box.erase:hover,
 .region-box.erase.highlighted {
-  background: rgba(198, 72, 47, 0.34);
+  background: rgba(198, 72, 47, 0.26);
   box-shadow: 0 0 0 3px rgba(198, 72, 47, 0.28);
 }
 
 .region-box.keep {
-  background: rgba(36, 102, 82, 0.16);
-  border: 2px solid rgba(36, 102, 82, 0.95);
+  background: rgba(36, 102, 82, 0.09);
+  border: 2px solid rgba(36, 102, 82, 0.92);
 }
 
 .region-box.keep:hover,
 .region-box.keep.highlighted {
-  background: rgba(36, 102, 82, 0.3);
+  background: rgba(36, 102, 82, 0.24);
   box-shadow: 0 0 0 3px rgba(36, 102, 82, 0.28);
 }
 

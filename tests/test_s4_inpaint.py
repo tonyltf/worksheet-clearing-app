@@ -98,6 +98,44 @@ def test_extract_and_apply_keep_regions() -> None:
     assert np.count_nonzero(filtered[180:220, 180:240]) > 0
 
 
+def test_printed_rule_protection_preserves_small_answer_boxes() -> None:
+    from app.pipeline.s4_inpaint import detect_printed_rules
+
+    img = np.full((400, 600, 3), 252, dtype=np.uint8)
+    # Small fill-in-the-blank rectangular answer box [  ] (64x36 px)
+    cv2.rectangle(img, (100, 150), (164, 186), (95, 95, 95), thickness=2)
+    # Handwritten vertical stroke inside the box (no 90-deg corner junction)
+    cv2.line(img, (132, 158), (132, 178), (110, 110, 110), thickness=2)
+
+    rules = detect_printed_rules(img)
+    assert rules[150, 132] == 255, "Top edge of small answer box should be protected"
+    assert rules[186, 132] == 255, "Bottom edge of small answer box should be protected"
+    assert rules[168, 100] == 255, "Left edge of small answer box should be protected"
+    assert rules[168, 164] == 255, "Right edge of small answer box should be protected"
+    assert rules[168, 132] == 0, "Standalone handwritten stroke inside box must NOT be protected"
+
+
+def test_composite_keep_regions_restores_only_kept_region() -> None:
+    from app.pipeline.s4_inpaint import composite_keep_regions, extract_mask_regions
+
+    norm = np.full((200, 200, 3), 250, dtype=np.uint8)
+    norm[30:55, 30:65] = (30, 40, 210)  # Region 1 (red)
+    norm[130:155, 130:165] = (200, 50, 40)  # Region 2 (blue)
+
+    full_inpainted = np.full((200, 200, 3), 250, dtype=np.uint8)  # Both regions erased
+
+    mask = np.zeros((200, 200), dtype=np.uint8)
+    mask[30:55, 30:65] = 255
+    mask[130:155, 130:165] = 255
+    _, label_map = extract_mask_regions(mask)
+
+    composited = composite_keep_regions(norm, full_inpainted, label_map, keep_ids={1})
+    assert composited.shape == norm.shape and composited.dtype == np.uint8
+    # Region 1 restored to original red ink; Region 2 remains cleanly erased white paper
+    assert int(composited[42, 47, 2]) > 180 and int(composited[42, 47, 0]) < 80
+    assert int(composited[142, 147].mean()) > 240
+
+
 def test_line_continuity_opencv_fallback_meets_psnr_and_ssim() -> None:
     clean, annotated, (x1, y1, x2, y2) = _make_underline_crossing_fixture()
     prob_mask = segment_handwriting(annotated, tile_size=512, overlap=64, threshold=0.45)

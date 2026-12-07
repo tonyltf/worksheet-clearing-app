@@ -13,11 +13,109 @@ import numpy as np
 from app.pipeline.runtime import DeviceType, create_ort_session
 
 
-def _detect_chromatic_pen_strokes(tile_bgr: np.ndarray) -> np.ndarray:
+def detect_printed_graphic_zones(image_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Detect printed colored illustrations and uniform pastel shaded panels.
+
+    Returns:
+        Tuple ``(solid_illustration_u8, pastel_panel_u8)`` of 2D uint8 masks (0/255):
+        - ``solid_illustration_u8``: Thick solid colored artwork (e.g. cartoons, icons,
+          juice boxes, milk cartons, colored charts/diagrams) and their enclosed internal
+          details. Thin handwritten pen strokes vanish under the morphological opening.
+        - ``pastel_panel_u8``: Large uniform pastel shaded container panels (e.g. light-blue
+          or light-green boxes, cyan equation banners), with pure-white answer-box cutouts
+          excluded so handwriting inside answer boxes is unaffected.
+    """
+    h, w = image_bgr.shape[:2]
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    l_ch = lab[:, :, 0]
+    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+
+    scale = max(w, h) / 1000.0
+    k_panel = max(15, int(round(19 * scale)) | 1)
+    k_fill = max(9, int(round(11 * scale)) | 1)
+    k_close_ill = max(21, int(round(27 * scale)) | 1)
+    k_close_pan = max(15, int(round(21 * scale)) | 1)
+    k_dil = max(7, int(round(11 * scale)) | 1)
+
+    # (A) Large uniform pastel tinted panels (e.g. light-green/blue panels, cyan banners)
+    tinted = ((chroma > 6.0) & (l_ch > 145.0)).astype(np.uint8)
+    panels = cv2.morphologyEx(
+        tinted,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_panel, k_panel)),
+    )
+    min_panel_area = int(round(900 * scale * scale))
+    n_p, lbl_p, stats_p, _ = cv2.connectedComponentsWithStats(panels, connectivity=8)
+    clean_panels = np.zeros_like(panels)
+    for idx in range(1, n_p):
+        if stats_p[idx, cv2.CC_STAT_AREA] >= min_panel_area:
+            clean_panels[lbl_p == idx] = 1
+
+    # (B) Thick solid colored illustration shapes (too wide to be thin pen strokes)
+    saturated = (chroma > 13.0).astype(np.uint8)
+    solid_shapes = cv2.morphologyEx(
+        saturated,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_fill, k_fill)),
+    )
+    min_shape_area = int(round(80 * scale * scale))
+    n_s, lbl_s, stats_s, _ = cv2.connectedComponentsWithStats(solid_shapes, connectivity=8)
+    clean_shapes = np.zeros_like(solid_shapes)
+    for idx in range(1, n_s):
+        if stats_s[idx, cv2.CC_STAT_AREA] >= min_shape_area:
+            clean_shapes[lbl_s == idx] = 1
+
+    if np.any(clean_shapes):
+        shape_enclosure = cv2.morphologyEx(
+            clean_shapes,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close_ill, k_close_ill)),
+        )
+        shape_enclosure = cv2.dilate(
+            shape_enclosure,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil)),
+            iterations=1,
+        )
+    else:
+        shape_enclosure = clean_shapes
+
+    if np.any(clean_panels):
+        # Punch out large pure-white cutouts (white answer boxes inside cyan banners) from panels
+        white_cutout = ((l_ch > 232.0) & (chroma < 5.5)).astype(np.uint8)
+        k_box_cut = max(9, int(round(13 * scale)) | 1)
+        big_white = cv2.morphologyEx(
+            white_cutout,
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (k_box_cut, k_box_cut)),
+        )
+        big_white = cv2.dilate(
+            big_white, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1
+        )
+        panel_dil = cv2.dilate(
+            clean_panels,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil)),
+            iterations=1,
+        )
+        panel_filled = cv2.morphologyEx(
+            panel_dil,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close_pan, k_close_pan)),
+        )
+        panel_filled[big_white > 0] = 0
+    else:
+        panel_filled = clean_panels
+
+    return (shape_enclosure * 255).astype(np.uint8), (panel_filled * 255).astype(np.uint8)
+
+
+def _detect_chromatic_pen_strokes(
+    tile_bgr: np.ndarray,
+    printed_prob: np.ndarray | None = None,
+) -> np.ndarray:
     """Estimate smooth probability [0, 1] for thin colored pen/grading strokes (red, blue, green).
 
-    Protects large solid colored illustrations/headers via morphological opening so colored
-    diagrams remain intact per Color-Mode Preservation constraints.
+    Protects solid colored illustrations, pastel panels, and IS-Net printed glyphs so colored
+    diagrams and printed colored headers remain intact per Color-Mode Preservation constraints.
     """
     lab = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     hsv = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
@@ -29,24 +127,25 @@ def _detect_chromatic_pen_strokes(tile_bgr: np.ndarray) -> np.ndarray:
     sat = hsv[:, :, 1]
     val = hsv[:, :, 2]
 
-    raw_color = np.clip((chroma - 9.0) / 24.0, 0.0, 1.0)
-    ink_visibility = np.clip(((255.0 - val) + 0.55 * sat) / 100.0, 0.0, 1.0)
+    raw_color = np.clip((chroma - 11.0) / 24.0, 0.0, 1.0)
+    ink_visibility = np.clip(((255.0 - val) + 0.55 * sat) / 105.0, 0.0, 1.0)
     color_response = raw_color * ink_visibility
 
-    # Distinguish large solid colored diagram fills (> ~23px wide) from thin/medium pen strokes
-    solid_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))
-    solid_mask = cv2.morphologyEx(
-        (color_response > 0.25).astype(np.uint8),
-        cv2.MORPH_OPEN,
-        solid_kernel,
-    )
-    if np.any(solid_mask):
-        solid_mask = cv2.dilate(
-            solid_mask,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
-            iterations=1,
-        )
-        color_response = color_response * (1.0 - solid_mask.astype(np.float32))
+    # Distinguish solid colored diagram fills & pastel panels from thin pen strokes
+    solid_ill, pastel_panel = detect_printed_graphic_zones(tile_bgr)
+    if np.any(solid_ill):
+        color_response = color_response * (solid_ill == 0).astype(np.float32)
+    if np.any(pastel_panel):
+        # Allow only strong contrasting pen strokes (e.g. red checkmark over light-green panel)
+        k_med = 13
+        bg_lab = cv2.medianBlur(cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2LAB), k_med).astype(np.float32)
+        ab_diff = np.hypot(lab[:, :, 1] - bg_lab[:, :, 1], lab[:, :, 2] - bg_lab[:, :, 2])
+        suppress_panel = (pastel_panel > 127) & (ab_diff < 32.0)
+        color_response[suppress_panel] = 0.0
+
+    if printed_prob is not None:
+        # Never override colored printed text/arrows/icons that IS-Net classified as printed
+        color_response[printed_prob > 0.30] = 0.0
 
     return np.clip(color_response, 0.0, 1.0).astype(np.float32)
 
@@ -169,8 +268,11 @@ class OnnxSegmentationBackend(SegmentationBackend):
             printed_prob = cv2.resize(printed_prob, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
 
         if self.fuse_chromatic_pen:
-            color_prob = _detect_chromatic_pen_strokes(tile_bgr)
-            prob = np.maximum(prob, color_prob)
+            color_prob = _detect_chromatic_pen_strokes(tile_bgr, printed_prob=printed_prob)
+            # Calibrated chromatic boost: catch faint colored pen marks without overriding
+            # high user sensitivity thresholds (e.g. 0.80) when IS-Net itself disagrees.
+            chromatic_boost = np.where(prob >= 0.25, color_prob, color_prob * 0.65)
+            prob = np.maximum(prob, chromatic_boost)
 
         return (
             np.clip(prob, 0.0, 1.0).astype(np.float32),
@@ -435,6 +537,41 @@ def segment_handwriting_detailed(
     if printed_accum is not None:
         cropped_prt = np.clip((printed_accum / denom)[:orig_h, :orig_w], 0.0, 1.0)
         printed_u8 = np.ascontiguousarray(np.round(cropped_prt * 255.0).astype(np.uint8), dtype=np.uint8)
+
+    # Full-page printed colored graphic & pastel panel protection:
+    # Prevents IS-Net from mistaking colored cartoon illustrations (milk cartons, juice boxes,
+    # icons) or pastel shaded graphic panels/banners for colored pen or highlighter marks.
+    solid_ill, pastel_panel = detect_printed_graphic_zones(image)
+    if np.any(solid_ill) or np.any(pastel_panel):
+        prob_u8 = prob_u8.copy()
+        if np.any(solid_ill):
+            prob_u8[solid_ill > 127] = 0
+        if np.any(pastel_panel):
+            lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+            l_ch = lab[:, :, 0]
+            scale = max(orig_w, orig_h) / 1000.0
+            k_med = max(11, min(31, int(round(17 * scale)) | 1))
+            bg_lab = cv2.medianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2LAB), k_med).astype(np.float32)
+            local_l_drop = bg_lab[:, :, 0] - l_ch
+            local_ab_diff = np.hypot(lab[:, :, 1] - bg_lab[:, :, 1], lab[:, :, 2] - bg_lab[:, :, 2])
+
+            # Inside pastel panels, suppress flat pastel fill and printed panel borders/arrows,
+            # while still letting high-contrast thin strokes (e.g. red checkmarks / dark pencil)
+            # drawn across a pastel panel pass through.
+            panel_bool = pastel_panel > 127
+            panel_edge = (
+                cv2.morphologyEx(
+                    pastel_panel,
+                    cv2.MORPH_GRADIENT,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                )
+                > 0
+            )
+            flat_or_same_hue = panel_bool & (local_ab_diff < 32.0) & (local_l_drop < 24.0)
+            panel_border_outline = panel_edge & (local_ab_diff < 36.0) & (local_l_drop < 52.0)
+            prob_u8[flat_or_same_hue | panel_border_outline] = 0
+            if printed_u8 is not None:
+                prob_u8[panel_bool & (printed_u8 > 55)] = 0
 
     return prob_u8, printed_u8
 

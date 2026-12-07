@@ -18,18 +18,21 @@ from app.pipeline.s3_segment import (
 
 
 def detect_printed_rules(image_bgr: np.ndarray) -> np.ndarray:
-    """Detect thin, straight, neutral-black horizontal/vertical printed rules.
+    """Detect straight neutral-black horizontal/vertical printed rules AND answer boxes ``[ ]``.
 
-    Protects answer underlines, fill-in-the-blank box edges, section dividers, and table
-    grids from being mistakenly erased during handwriting segmentation and hysteresis.
+    Protects answer underlines, fill-in-the-blank rectangular boxes, section dividers, and table
+    grids from being mistakenly erased during handwriting segmentation and hysteresis, without
+    protecting standalone handwritten strokes like ``1`` or ``7``.
     """
     h, w = image_bgr.shape[:2]
     lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     l_ch = lab[:, :, 0]
     chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
-    neutral_dark = ((l_ch < 175.0) & (chroma < 14.0)).astype(np.uint8)
+    # Neutral dark/gray ink (covers both crisp black underlines and light-gray answer box frames)
+    neutral_dark = ((l_ch < 195.0) & (chroma < 14.0)).astype(np.uint8)
 
+    # 1. Long rules (underlines, table borders, section dividers)
     h_len = max(35, int(round(w * 0.042)))
     v_len = max(45, int(round(h * 0.048)))
 
@@ -54,7 +57,42 @@ def detect_printed_rules(image_bgr: np.ndarray) -> np.ndarray:
         cv2.MORPH_OPEN,
         cv2.getStructuringElement(cv2.MORPH_RECT, (9, v_len)),
     )
-    rules = cv2.bitwise_or(cv2.subtract(h_lines, thick_h), cv2.subtract(v_lines, thick_v))
+    long_rules = cv2.bitwise_or(cv2.subtract(h_lines, thick_h), cv2.subtract(v_lines, thick_v))
+
+    # 2. Small rectangular fill-in-the-blank answer boxes [  ]:
+    # Detect shorter straight H/V thin segments and keep ONLY segments that meet at 90-degree corners.
+    box_h_len = min(max(16, int(round(min(w, h) * 0.045))), max(16, int(round(w * 0.024))))
+    box_v_len = min(max(14, int(round(min(w, h) * 0.035))), max(14, int(round(h * 0.016))))
+
+    bh = cv2.morphologyEx(
+        neutral_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (box_h_len, 1))
+    )
+    bv = cv2.morphologyEx(
+        neutral_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, box_v_len))
+    )
+    t_bh = cv2.morphologyEx(
+        neutral_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (box_h_len, 7))
+    )
+    t_bv = cv2.morphologyEx(
+        neutral_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (7, box_v_len))
+    )
+    thin_bh = cv2.subtract(bh, t_bh)
+    thin_bv = cv2.subtract(bv, t_bv)
+
+    k5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    corners = (cv2.dilate(thin_bh, k5) > 0) & (cv2.dilate(thin_bv, k5) > 0)
+
+    box_edges = np.zeros_like(neutral_dark)
+    if np.any(corners):
+        for seg_map in (thin_bh, thin_bv):
+            n_c, lbl_c = cv2.connectedComponents(seg_map, connectivity=8)
+            if n_c > 1:
+                hit_lbls = np.unique(lbl_c[corners])
+                hit_lbls = hit_lbls[hit_lbls > 0]
+                if hit_lbls.size > 0:
+                    box_edges[np.isin(lbl_c, hit_lbls)] = 1
+
+    rules = cv2.bitwise_or(long_rules, box_edges)
     return (rules > 0).astype(np.uint8) * 255
 
 
@@ -67,15 +105,12 @@ def refine_mask(
     image_bgr: np.ndarray | None = None,
     printed_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Threshold Stage 3 probability map with printed-rule protection, hysteresis, and dilation.
+    """Threshold Stage 3 probability map with printed-rule/box protection, hysteresis, and dilation.
 
-    1. Guards straight printed underlines/box edges before hysteresis so hysteresis never
-       walks along an answer underline (while still allowing colored/crossing strokes at
-       intersections).
-    2. Uses dual-threshold hysteresis + optional ink-aware halo completion so detected
-       handwriting strokes are completely enclosed without dark fringes.
-    3. Protects high-confidence printed text glyphs from halo growth when IS-Net's printed
-       class map is available.
+    1. Guards straight printed underlines/answer-boxes and IS-Net confident printed text BEFORE
+       hysteresis so hysteresis never walks into printed numbers, operators, or box outlines.
+    2. Uses dual-threshold hysteresis + tight ink-aware halo completion so detected handwriting
+       strokes are cleanly enclosed without eating nearby printed glyphs.
     """
     if prob_mask.dtype != np.uint8:
         raise ValueError(f"Expected uint8 probability mask, got {prob_mask.dtype}")
@@ -93,6 +128,11 @@ def refine_mask(
     confident_printed: np.ndarray | None = None
     l_ch: np.ndarray | None = None
 
+    if printed_mask is not None:
+        # Protect any glyph where IS-Net says printed >= 0.45 and printed > handwriting
+        confident_printed = (printed_mask >= 115) & (printed_mask > prob_mask)
+        prob_work[confident_printed] = 0
+
     if image_bgr is not None:
         lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
         l_ch = lab[:, :, 0]
@@ -107,11 +147,10 @@ def refine_mask(
             )
             > 0
         )
-        colored_crossing = (chroma > 15.0) & (l_ch < 230.0)
-        strong_hw_only = prob_mask > 220
+        colored_crossing = (chroma > 16.0) & (l_ch < 230.0)
+        strong_hw_only = prob_mask > 225
         if printed_mask is not None:
             strong_hw_only = strong_hw_only & (printed_mask < 26)
-            confident_printed = (printed_mask > 184) & (prob_mask < 40)
 
         protected_rules = rules_guard & (~colored_crossing) & (~strong_hw_only)
         prob_work[protected_rules] = 0
@@ -122,7 +161,7 @@ def refine_mask(
         return np.zeros_like(prob_mask, dtype=np.uint8)
 
     if use_hysteresis:
-        low_cutoff = int(round(max(0.12, threshold * 0.52) * 255.0))
+        low_cutoff = int(round(max(0.14, threshold * 0.60) * 255.0))
         weak_u8 = (prob_work >= low_cutoff).astype(np.uint8)
         num_w, labels_w = cv2.connectedComponents(weak_u8, connectivity=8)
         if num_w > 1:
@@ -134,8 +173,15 @@ def refine_mask(
     else:
         binary = strong.astype(np.uint8) * 255
 
-    # On full-page scans (>= 500k px), drop isolated sub-12px dust specks
-    min_area = min_component_area if min_component_area is not None else (12 if h * w >= 500_000 else 0)
+    # On full-page scans (>= 500k px), drop isolated resolution-scaled dust specks
+    if min_component_area is not None:
+        min_area = min_component_area
+    elif h * w >= 500_000:
+        scale = max(w, h) / 1000.0
+        min_area = max(14, int(round(16 * scale * scale)))
+    else:
+        min_area = 0
+
     if min_area > 0:
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
         filtered = np.zeros_like(binary)
@@ -147,11 +193,11 @@ def refine_mask(
     if not np.any(binary):
         return np.ascontiguousarray(binary, dtype=np.uint8)
 
-    # Ink-aware stroke halo completion on large pages: absorb immediately adjacent non-paper
-    # stroke fringe pixels within 3px while staying strictly out of printed rules & glyphs.
+    # Tight ink-aware stroke halo completion on large pages: absorb immediately adjacent
+    # stroke fringe pixels within 2px while staying strictly out of printed rules & glyphs.
     grown = binary
     if l_ch is not None and dilation_iterations > 0 and max(h, w) >= 900:
-        any_ink = l_ch < 215.0
+        any_ink = l_ch < 210.0
         if protected_rules is not None:
             any_ink = any_ink & (~protected_rules)
         if confident_printed is not None:
@@ -160,7 +206,7 @@ def refine_mask(
         near_mask = (
             cv2.dilate(
                 binary,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
                 iterations=1,
             )
             > 0
@@ -174,18 +220,14 @@ def refine_mask(
     if dilation_iterations == 0:
         return np.ascontiguousarray(grown, dtype=np.uint8)
 
-    effective_iters = dilation_iterations
-    if max(h, w) >= 1200 and dilation_iterations >= 2:
-        effective_iters = dilation_iterations + 1
-
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    dilated = cv2.dilate(grown, kernel, iterations=effective_iters)
+    dilated = cv2.dilate(grown, kernel, iterations=dilation_iterations)
 
     if confident_printed is not None:
         dilated[confident_printed] = 0
 
     if protected_rules is not None:
-        # Allow dilation across a printed rule ONLY right where strong handwriting crosses it
+        # Allow dilation across a printed rule/box ONLY right where strong handwriting crosses it
         rule_cross = (
             cv2.dilate(
                 binary,
@@ -205,18 +247,17 @@ def extract_mask_regions(
 ) -> tuple[list[dict[str, object]], np.ndarray]:
     """Group nearby detected handwriting strokes into clickable worksheet sections.
 
-    Returns:
-        Tuple of ``(regions_list, label_map_uint16)`` where each region dict has keys
-        ``id, x, y, width, height, area, action`` and ``label_map`` assigns every masked
-        pixel to its integer ``region_id`` (``0`` for background).
+    Uses a tight grouping radius so separate handwritten answers and adjacent printed
+    elements stay cleanly isolated instead of merging into large overlapping boxes.
     """
     h, w = dilated_mask.shape[:2]
     if not np.any(dilated_mask):
         return [], np.zeros((h, w), dtype=np.uint16)
 
     keep_set = keep_ids or set()
-    # Group nearby strokes belonging to the same handwritten word/answer/circle
-    group_k = max(15, min(33, int(round(w * 0.022)) | 1))
+    # Tight grouping radius: connects fragments of the same handwritten answer without
+    # bridging across separate problems or diagrams.
+    group_k = max(7, min(15, int(round(w * 0.008)) | 1))
     grouped = cv2.dilate(
         (dilated_mask > 127).astype(np.uint8) * 255,
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (group_k, group_k)),
@@ -272,6 +313,41 @@ def apply_keep_regions(
     keep_pixels = np.isin(label_map, list(keep_set))
     filtered[keep_pixels] = 0
     return np.ascontiguousarray(filtered, dtype=np.uint8)
+
+
+def composite_keep_regions(
+    norm_bgr: np.ndarray,
+    full_inpainted_bgr: np.ndarray,
+    label_map: np.ndarray,
+    keep_ids: set[int] | list[int],
+) -> np.ndarray:
+    """Instantly restore user-kept regions onto the cached full-inpainted image.
+
+    Avoids re-running LaMa ONNX inference when toggling regions between ERASE and KEEP:
+    pixels belonging to ``keep_ids`` are softly composited back from ``norm_bgr`` while all
+    other regions retain their cached LaMa reconstruction.
+    """
+    keep_set = {int(rid) for rid in keep_ids}
+    if not keep_set:
+        return full_inpainted_bgr.copy()
+
+    keep_core = np.isin(label_map, list(keep_set)).astype(np.uint8)
+    if not np.any(keep_core):
+        return full_inpainted_bgr.copy()
+
+    still_erased = (label_map > 0) & (keep_core == 0)
+    # Expand kept mask by 2px (strictly excluding still-erased strokes) to remove any edge seam
+    keep_expanded = cv2.dilate(
+        keep_core,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+        iterations=1,
+    )
+    keep_expanded[still_erased] = 0
+
+    alpha = cv2.GaussianBlur(keep_expanded.astype(np.float32), (3, 3), 0)[:, :, None]
+    alpha = np.where(keep_core[:, :, None] > 0, 1.0, alpha)
+    blended = full_inpainted_bgr.astype(np.float32) * (1.0 - alpha) + norm_bgr.astype(np.float32) * alpha
+    return np.ascontiguousarray(np.clip(np.round(blended), 0, 255), dtype=np.uint8)
 
 
 class InpaintingBackend(ABC):

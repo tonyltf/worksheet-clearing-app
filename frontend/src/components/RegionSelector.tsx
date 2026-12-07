@@ -5,7 +5,9 @@ type RegionFilter = 'all' | 'erase' | 'keep';
 
 interface RegionSelectorProps {
   originalUrl: string;
+  maskUrl: string;
   pageNumber: number;
+  totalPages: number;
   imageWidth: number;
   imageHeight: number;
   regions: DetectedRegion[];
@@ -20,7 +22,9 @@ interface RegionSelectorProps {
 
 export const RegionSelector: React.FC<RegionSelectorProps> = ({
   originalUrl,
+  maskUrl,
   pageNumber,
+  totalPages,
   imageWidth,
   imageHeight,
   regions,
@@ -34,6 +38,7 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
 }) => {
   const [hoveredId, setHoveredId] = useState<number | null>(null);
   const [filter, setFilter] = useState<RegionFilter>('all');
+  const [showExactMask, setShowExactMask] = useState<boolean>(false);
 
   const totalCount = regions.length;
   const keepCount = regions.filter((r) => keepIds.has(r.id)).length;
@@ -73,8 +78,17 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
             <span className="legend-dot keep" />
             Keep: {keepCount}
           </span>
+          <label className="checkbox-pill checkbox-pill-compact" htmlFor="region-mask-toggle">
+            <input
+              id="region-mask-toggle"
+              type="checkbox"
+              checked={showExactMask}
+              onChange={(e) => setShowExactMask(e.target.checked)}
+            />
+            Show exact mask
+          </label>
           <span className="tool-hint">
-            Click a box, its #ID headline, or any row in the side list to toggle Erase / Keep
+            Only masked strokes inside a box are erased; printed text stays protected.
           </span>
         </div>
 
@@ -104,7 +118,11 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
             disabled={!dirty || applying}
             onClick={onApply}
           >
-            {applying ? 'Applying…' : 'Apply Selection'}
+            {applying
+              ? 'Applying…'
+              : totalPages > 1
+                ? `Apply to P${pageNumber}`
+                : 'Apply Selection'}
           </button>
         </div>
       </div>
@@ -122,6 +140,14 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
               src={originalUrl}
               alt={`Detected sections on worksheet page ${pageNumber}`}
             />
+            {showExactMask && (
+              <img
+                className="compare-img region-exact-mask"
+                src={maskUrl}
+                alt=""
+                aria-hidden="true"
+              />
+            )}
 
             {imageWidth > 0 && imageHeight > 0 && (
               <div className="region-overlay-layer" aria-label="Detected handwriting sections">
