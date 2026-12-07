@@ -1,0 +1,22 @@
+# Ignore local development environments, caches, and runtime data during Podman/Docker builds
+.git
+.gitignore
+.venv
+.env
+.env.*
+.pytest_cache
+.ruff_cache
+.agents
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.log
+
+# Frontend host dependencies & build artifacts (rebuilt cleanly inside frontend-builder stage)
+frontend/node_modules
+frontend/dist
+
+# Runtime data & large model weights (mounted via volumes at runtime)
+models/
+storage/
+tests/

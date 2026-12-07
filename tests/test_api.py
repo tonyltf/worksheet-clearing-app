@@ -298,3 +298,29 @@ def test_job_history_delete_and_full_a4_margin_default(tmp_path: Path) -> None:
         assert del_resp.status_code == 204
         assert client.get(f"/api/v1/jobs/{job_id}").status_code == 404
         assert client.get("/api/v1/jobs").json() == []
+
+
+def test_web_ui_serves_favicon_assets(tmp_path: Path) -> None:
+    frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    if not frontend_dist.is_dir():
+        return
+
+    settings = Settings(
+        storage_dir=tmp_path / "storage",
+        models_dir=tmp_path / "models",
+        queue_mode="inline",
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        html = client.get("/")
+        assert html.status_code == 200
+        assert "/favicon.svg" in html.text
+        assert "/favicon.ico" in html.text
+
+        svg_resp = client.get("/favicon.svg")
+        assert svg_resp.status_code == 200
+        assert "<svg" in svg_resp.text
+
+        ico_resp = client.get("/favicon.ico")
+        assert ico_resp.status_code == 200
+        assert len(ico_resp.content) > 100

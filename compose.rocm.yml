@@ -1,0 +1,27 @@
+# Optional AMD ROCm GPU passthrough overlay for Podman / Docker on Linux.
+# Usage (requires host ROCm drivers + container built with onnxruntime-rocm):
+#   podman compose -f docker-compose.yml -f compose.rocm.yml up --build
+services:
+  api:
+    environment:
+      DEVICE: rocm
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp=unconfined
+
+  worker:
+    environment:
+      DEVICE: rocm
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp=unconfined

@@ -38,6 +38,7 @@ def download_file(url: str, dest: Path) -> None:
             print(f"  {mb_done:.1f} / {mb_total:.1f} MB ({pct:.1f}%)", flush=True)
 
     urllib.request.urlretrieve(url, tmp_path, reporthook=_progress)
+    tmp_path.chmod(0o644)
     tmp_path.replace(dest)
     print(f"Saved {dest} ({dest.stat().st_size / (1024 * 1024):.1f} MB)")
 

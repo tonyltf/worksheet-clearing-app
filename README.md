@@ -47,15 +47,34 @@ npm --prefix frontend run build
 
 Open the Web UI at `http://localhost:8000` (API docs at `http://localhost:8000/docs`).
 
-### Containerized Deployment (Docker / Rootless Podman)
+### Containerized Deployment (Rootless Podman / Docker)
 
+Download model weights into `./models/` first (mounted read-only into containers):
 ```bash
-# Download weights into ./models/ first (mounted read-only into containers)
-.venv/bin/python scripts/download_models.py
-
-# Launch Redis + API + background Worker
-docker compose up --build
+python3 scripts/download_models.py
 ```
+
+**Option 1 — Podman Compose (Redis + API + horizontally scalable workers):**
+```bash
+# Start Redis + API + 1 Worker (works with podman compose, podman-compose, or docker compose)
+podman compose up --build
+
+# Scale horizontally across multiple pages of the same multi-page PDF
+podman compose up --build --scale worker=4
+```
+
+**Option 2 — Single Rootless Podman Container (no Redis or Compose needed):**
+```bash
+podman build -t localhost/clearsheet:latest -f Containerfile .
+
+# Run with a named volume for persistent worksheet history
+podman run --rm -p 8000:8000 \
+  -v ./models:/app/models:ro \
+  -v clearsheet_storage:/data/storage \
+  -e PAGE_CONCURRENCY=4 \
+  localhost/clearsheet:latest
+```
+*(Want to bind-mount `./storage` directly on the host with rootless Podman? Pass `-v ./storage:/data/storage:U`. On SELinux hosts like Fedora/RHEL, append `:Z` to host bind mounts, e.g. `-v ./models:/app/models:ro,Z`.)*
 
 ---
 
@@ -123,7 +142,7 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 ## Testing & Linting
 
 ```bash
-# Run all 35 unit & integration tests (Stages 1–5, runtime providers, IS-Net ONNX, LaMa ONNX, API, history, PDF, Redis worker)
+# Run all 36 unit & integration tests (Stages 1–5, runtime providers, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

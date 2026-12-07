@@ -1,9 +1,12 @@
+# Rootless Podman Compose & Docker Compose stack (Redis + API + scalable Workers)
+# Usage:
+#   podman compose up --build
+#   podman compose up --build --scale worker=4
 services:
   redis:
-    image: redis:7-alpine
+    image: docker.io/library/redis:7-alpine
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -11,27 +14,36 @@ services:
       retries: 5
 
   api:
+    image: localhost/clearsheet:latest
     build:
       context: .
       dockerfile: Containerfile
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${PORT:-8000}:8000"
     environment:
       REDIS_URL: redis://redis:6379/0
       STORAGE_DIR: /data/storage
       MODELS_DIR: /app/models
       QUEUE_MODE: redis
-      DEVICE: cpu
+      DEVICE: ${DEVICE:-auto}
+      INPAINT_BACKEND: ${INPAINT_BACKEND:-auto}
+      ORT_INTRA_OP_NUM_THREADS: ${ORT_INTRA_OP_NUM_THREADS:-0}
     volumes:
       - worksheet_storage:/data/storage
       - ./models:/app/models:ro
     depends_on:
-      redis:
-        condition: service_healthy
+      - redis
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
-  # Scale horizontally for multi-page PDFs: docker compose up --build --scale worker=4
+  # Scale horizontally for multi-page PDFs: podman compose up --build --scale worker=4
   worker:
+    image: localhost/clearsheet:latest
     build:
       context: .
       dockerfile: Containerfile
@@ -42,14 +54,14 @@ services:
       STORAGE_DIR: /data/storage
       MODELS_DIR: /app/models
       QUEUE_MODE: redis
-      DEVICE: cpu
-      ORT_INTRA_OP_NUM_THREADS: "0"
+      DEVICE: ${DEVICE:-auto}
+      INPAINT_BACKEND: ${INPAINT_BACKEND:-auto}
+      ORT_INTRA_OP_NUM_THREADS: ${ORT_INTRA_OP_NUM_THREADS:-0}
     volumes:
       - worksheet_storage:/data/storage
       - ./models:/app/models:ro
     depends_on:
-      redis:
-        condition: service_healthy
+      - redis
 
 volumes:
   worksheet_storage:

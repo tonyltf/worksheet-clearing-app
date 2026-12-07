@@ -7,6 +7,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 import cv2
@@ -685,7 +686,15 @@ def run_redis_worker_loop(
     logger.info("Worker listening on Redis queue %s (%s)", cfg.redis_queue_key, cfg.redis_url)
 
     while running:
-        item = client.blpop(cfg.redis_queue_key, timeout=poll_timeout)
+        try:
+            item = client.blpop(cfg.redis_queue_key, timeout=poll_timeout)
+        except redis.exceptions.RedisError as exc:
+            if max_jobs is not None:
+                raise
+            logger.warning("Waiting for Redis (%s): %s", cfg.redis_url, exc)
+            time.sleep(1.5)
+            continue
+
         if item is None:
             if max_jobs is not None:
                 break
