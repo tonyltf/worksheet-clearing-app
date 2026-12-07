@@ -97,14 +97,25 @@ Configure via environment variables or `.env` (see [`Settings`](app/config.py)):
 | `MAX_PDF_PAGES` | `30` | Maximum pages expanded per upload batch |
 | `MAX_PDF_UPLOAD_BYTES` | `52428800` | Max PDF upload size (50 MB; images are capped at 20 MB each) |
 
-**AMD Radeon GPU Acceleration on Ubuntu (ROCm — e.g. Radeon 890M / RDNA 3 / 3.5):**
-```bash
-# 1. Ensure ROCm (6.3+ recommended for Radeon 890M / gfx1150) is installed and user is in video & render groups
-# 2. Replace CPU onnxruntime with AMD's ROCm wheel matching your installed ROCm version (example: 6.4.2):
-uv pip uninstall --python .venv/bin/python onnxruntime
-uv pip install --python .venv/bin/python onnxruntime-rocm -f https://repo.radeon.com/rocm/manylinux/rocm-rel-6.4.2/
+**AMD Radeon GPU Acceleration (ROCm 7.2+ / MIGraphX — Fedora & Ubuntu):**
 
-# 3. Verify ROCMExecutionProvider is detected and launch (DEVICE=auto or DEVICE=rocm)
+*Option A — Rootless Podman Compose (recommended for ROCm 7.2+ hosts):*
+```bash
+# 1. Ensure your host user belongs to video & render groups (`groups`)
+# 2. Build Containerfile.rocm (official rocm/onnxruntime ROCm 7.2.2 + MIGraphX) & attach /dev/kfd + /dev/dri:
+podman compose -f docker-compose.yml -f compose.rocm.yml up --build
+```
+*(In ROCm 7.2 / ONNX Runtime 1.23+, AMD uses `MIGraphXExecutionProvider`; `DEVICE=rocm` activates it automatically and caches compiled `.mxr` graphs under `/data/storage/.migraphx_cache` so restarts stay fast. Optional `HSA_OVERRIDE_GFX_VERSION=...` in `.env` is forwarded automatically. On Docker Engine, swap `keep-groups` in `compose.rocm.yml` for `video` and `render`.)*
+
+*Option B — Native host `.venv`:*
+```bash
+# Replace CPU onnxruntime with AMD's ROCm/MIGraphX wheel matching your host ROCm release:
+#   ROCm 7.2+: onnxruntime-migraphx (rocm-rel-7.2.2/)
+#   ROCm 6.4:  onnxruntime-rocm (rocm-rel-6.4.2/)
+uv pip uninstall --python .venv/bin/python onnxruntime
+uv pip install --python .venv/bin/python onnxruntime-migraphx -f https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.2/
+
+# Verify provider detection and launch (DEVICE=rocm or DEVICE=auto in .env)
 .venv/bin/python -c "import onnxruntime as ort; print(ort.get_available_providers())"
 DEVICE=rocm .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
@@ -113,7 +124,7 @@ DEVICE=rocm .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 **Horizontal scaling for multi-page PDFs (`QUEUE_MODE=redis`):**
 ```bash
 # Scale to 4 parallel workers across pages of the same multi-page PDF
-docker compose up --build --scale worker=4
+podman compose up --build --scale worker=4
 ```
 
 **Fast CPU-only mode** (keeps full IS-Net ONNX segmentation, runs ~50× faster Stage 4 on CPU):
@@ -146,7 +157,7 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 ## Testing & Linting
 
 ```bash
-# Run all 41 unit & integration tests (Stages 1–5, feedback learning, runtime providers, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
+# Run all 42 unit & integration tests (Stages 1–5, feedback learning, runtime providers, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

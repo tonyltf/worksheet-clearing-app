@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 from app.schemas import DeviceType
@@ -32,17 +33,23 @@ def get_available_ort_providers() -> list[str]:
     except Exception:
         return []
 
-    # Optional registration for newer AMD MIGraphX EP plugin wheels if installed
+    # Optional registration for newer AMD MIGraphX EP plugin wheels (ROCm 10+ / ORT 1.24+)
     try:
-        import onnxruntime_ep_migraphx  # type: ignore[import-not-found]
+        import onnxruntime_ep_migraphx as migx_ep  # type: ignore[import-not-found]
 
-        if hasattr(onnxruntime_ep_migraphx, "get_library_path") and hasattr(
-            ort, "register_execution_provider_library"
-        ):
-            ort.register_execution_provider_library(
-                "MIGraphXExecutionProvider",
-                onnxruntime_ep_migraphx.get_library_path(),
-            )
+        if hasattr(ort, "register_execution_provider_library"):
+            if hasattr(migx_ep, "get_ep_names") and hasattr(migx_ep, "get_library_paths"):
+                for ep_name, lib_path in zip(
+                    migx_ep.get_ep_names(),
+                    migx_ep.get_library_paths(),
+                    strict=False,
+                ):
+                    ort.register_execution_provider_library(ep_name, lib_path)
+            elif hasattr(migx_ep, "get_library_path"):
+                ort.register_execution_provider_library(
+                    "MIGraphXExecutionProvider",
+                    migx_ep.get_library_path(),
+                )
     except Exception:
         pass
 
@@ -77,6 +84,30 @@ def resolve_ort_providers(
     return providers
 
 
+def _build_provider_specs(
+    providers: list[str],
+    migraphx_cache_dir: str | Path | None = None,
+) -> list[str | tuple[str, dict[str, str]]]:
+    """Attach optional provider options (such as persistent MIGraphX .mxr cache directory)."""
+    cache_raw = (
+        str(migraphx_cache_dir)
+        if migraphx_cache_dir is not None
+        else os.environ.get("MIGRAPHX_CACHE_DIR", "").strip()
+    )
+    specs: list[str | tuple[str, dict[str, str]]] = []
+    for ep in providers:
+        if ep == "MIGraphXExecutionProvider" and cache_raw:
+            cache_path = Path(cache_raw)
+            try:
+                cache_path.mkdir(parents=True, exist_ok=True)
+                specs.append((ep, {"migraphx_model_cache_dir": str(cache_path)}))
+                continue
+            except OSError as exc:
+                logger.warning("Could not create MIGraphX cache dir %s: %s", cache_path, exc)
+        specs.append(ep)
+    return specs
+
+
 def describe_active_device(
     device: DeviceType = "cpu",
     available: list[str] | None = None,
@@ -96,6 +127,7 @@ def create_ort_session(
     import onnxruntime as ort
 
     providers = resolve_ort_providers(device=device)
+    provider_specs = _build_provider_specs(providers)
     sess_opts = ort.SessionOptions()
     sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
@@ -108,8 +140,30 @@ def create_ort_session(
         sess_opts.intra_op_num_threads = intra_op_num_threads
 
     try:
-        return ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=providers)
+        session = ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=provider_specs)
+        logger.info(
+            "Loaded ONNX model %s with active providers=%s",
+            Path(model_path).name,
+            session.get_providers(),
+        )
+        return session
     except Exception as exc:
+        last_exc: Exception = exc
+        # If provider options (e.g. migraphx_model_cache_dir) were rejected, retry plain GPU EP
+        if provider_specs != providers:
+            try:
+                session = ort.InferenceSession(
+                    str(model_path), sess_options=sess_opts, providers=providers
+                )
+                logger.info(
+                    "Loaded ONNX model %s with active providers=%s",
+                    Path(model_path).name,
+                    session.get_providers(),
+                )
+                return session
+            except Exception as retry_exc:
+                last_exc = retry_exc
+
         if providers == ["CPUExecutionProvider"]:
             raise
         logger.warning(
@@ -117,7 +171,7 @@ def create_ort_session(
             "falling back to CPUExecutionProvider.",
             model_path,
             providers,
-            exc,
+            last_exc,
         )
         cpu_opts = ort.SessionOptions()
         cpu_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL

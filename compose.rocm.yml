@@ -1,27 +1,61 @@
-# Optional AMD ROCm GPU passthrough overlay for Podman / Docker on Linux.
-# Usage (requires host ROCm drivers + container built with onnxruntime-rocm):
+# AMD ROCm 7.2+ / MIGraphX GPU overlay for Rootless Podman Compose & Docker Compose on Linux.
+#
+# Builds Containerfile.rocm (based on AMD's official rocm/onnxruntime ROCm 7.2.2 image with
+# MIGraphXExecutionProvider) and passes /dev/kfd + /dev/dri into API and worker containers.
+#
+# Usage (Fedora / Ubuntu with rootless Podman):
 #   podman compose -f docker-compose.yml -f compose.rocm.yml up --build
+#
+# Notes:
+# - Ensure your host user belongs to the `video` and `render` groups (`groups` / `usermod -aG video,render $USER`).
+# - `group_add: [keep-groups]` is for rootless Podman (crun); on Docker Engine replace with `[video, render]`.
+# - `label=disable` allows Fedora SELinux hosts to access /dev/kfd and ./models out of the box
+#   (alternatively run `sudo setsebool -P container_use_devices 1` and remove `label=disable`).
+# - Optional .env variables automatically forwarded into containers:
+#     DEVICE=rocm
+#     HSA_OVERRIDE_GFX_VERSION=11.0.0   # Only if your Radeon/Ryzen GPU requires a GFX override
+#     ROCR_VISIBLE_DEVICES=0
 services:
   api:
+    image: localhost/clearsheet:rocm
+    build:
+      context: .
+      dockerfile: Containerfile.rocm
+      args:
+        ROCM_BASE_IMAGE: ${ROCM_BASE_IMAGE:-docker.io/rocm/onnxruntime:rocm7.2.2_ub24.04_ort1.23_torch2.10.0}
     environment:
-      DEVICE: rocm
+      DEVICE: ${DEVICE:-rocm}
+      MIGRAPHX_CACHE_DIR: /data/storage/.migraphx_cache
+      HSA_OVERRIDE_GFX_VERSION: ${HSA_OVERRIDE_GFX_VERSION:-}
+      ROCR_VISIBLE_DEVICES: ${ROCR_VISIBLE_DEVICES:-}
     devices:
       - /dev/kfd:/dev/kfd
       - /dev/dri:/dev/dri
     group_add:
-      - video
-      - render
+      - keep-groups
     security_opt:
       - seccomp=unconfined
+      - label=disable
+    shm_size: "2g"
 
   worker:
+    image: localhost/clearsheet:rocm
+    build:
+      context: .
+      dockerfile: Containerfile.rocm
+      args:
+        ROCM_BASE_IMAGE: ${ROCM_BASE_IMAGE:-docker.io/rocm/onnxruntime:rocm7.2.2_ub24.04_ort1.23_torch2.10.0}
     environment:
-      DEVICE: rocm
+      DEVICE: ${DEVICE:-rocm}
+      MIGRAPHX_CACHE_DIR: /data/storage/.migraphx_cache
+      HSA_OVERRIDE_GFX_VERSION: ${HSA_OVERRIDE_GFX_VERSION:-}
+      ROCR_VISIBLE_DEVICES: ${ROCR_VISIBLE_DEVICES:-}
     devices:
       - /dev/kfd:/dev/kfd
       - /dev/dri:/dev/dri
     group_add:
-      - video
-      - render
+      - keep-groups
     security_opt:
       - seccomp=unconfined
+      - label=disable
+    shm_size: "2g"

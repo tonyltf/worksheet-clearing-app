@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from app.pipeline.runtime import describe_active_device, resolve_ort_providers
+from pathlib import Path
+
+from app.pipeline.runtime import (
+    _build_provider_specs,
+    describe_active_device,
+    resolve_ort_providers,
+)
 
 
 def test_resolve_providers_cpu_always_uses_cpu() -> None:
@@ -61,3 +67,16 @@ def test_resolve_providers_falls_back_cleanly_when_gpu_ep_missing() -> None:
     for dev in ("cuda", "rocm", "migraphx", "dml", "auto"):
         assert resolve_ort_providers(dev, available=cpu_only) == ["CPUExecutionProvider"]
         assert describe_active_device(dev, available=cpu_only)[0] == "cpu"
+
+
+def test_migraphx_cache_dir_provider_options(tmp_path: Path) -> None:
+    providers = ["MIGraphXExecutionProvider", "CPUExecutionProvider"]
+    assert _build_provider_specs(providers, migraphx_cache_dir="") == providers
+
+    cache_dir = tmp_path / ".migraphx_cache"
+    specs = _build_provider_specs(providers, migraphx_cache_dir=cache_dir)
+    assert cache_dir.is_dir()
+    assert specs == [
+        ("MIGraphXExecutionProvider", {"migraphx_model_cache_dir": str(cache_dir)}),
+        "CPUExecutionProvider",
+    ]
