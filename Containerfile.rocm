@@ -47,33 +47,9 @@ COPY scripts/ ./scripts/
 COPY --from=frontend-builder /web/dist ./frontend/dist
 
 # Preserve AMD's pre-installed onnxruntime-migraphx and numpy ABI inside /opt/venv:
-# 1. Constrain numpy to the exact version pre-installed in the ROCm base image (if present).
-# 2. Install all ClearSheet dependencies from pyproject.toml EXCEPT plain CPU onnxruntime.
-# 3. Install ClearSheet itself with --no-deps so PyPI onnxruntime is never pulled in.
-# 4. Verify MIGraphXExecutionProvider or ROCMExecutionProvider is registered.
-RUN python -c "\
-import importlib.metadata as md, pathlib, subprocess, sys, tomllib; \
-constraints = []; \
-try: \
-    constraints.append(f'numpy=={md.version(\"numpy\")}'); \
-except md.PackageNotFoundError: \
-    pass; \
-cfile = pathlib.Path('/tmp/rocm-base-constraints.txt'); \
-cfile.write_text('\n'.join(constraints) + '\n', encoding='utf-8'); \
-raw_deps = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['dependencies']; \
-deps = [d for d in raw_deps if not d.lower().startswith(('onnxruntime', 'numpy'))]; \
-cmd = [sys.executable, '-m', 'pip', 'install', '--no-cache-dir']; \
-if constraints: \
-    cmd += ['-c', str(cfile)]; \
-cmd += deps; \
-subprocess.check_call(cmd); \
-cfile.unlink(missing_ok=True)" \
-    && python -m pip install --no-cache-dir --no-deps . \
-    && python -c "\
-import cv2, fastapi, onnxruntime as ort; \
-ps = ort.get_available_providers(); \
-print('Verified ROCm ORT providers:', ps); \
-assert 'MIGraphXExecutionProvider' in ps or 'ROCMExecutionProvider' in ps, f'Missing AMD GPU EP: {ps}'"
+# installs ClearSheet dependencies excluding plain CPU onnxruntime, installs ClearSheet with
+# --no-deps, and verifies MIGraphXExecutionProvider or ROCMExecutionProvider is available.
+RUN python scripts/install_rocm_deps.py
 
 # Entrypoint unsets empty optional ROCm env vars forwarded from Compose/.env so libhsa never
 # receives an empty HSA_OVERRIDE_GFX_VERSION="" or ROCR_VISIBLE_DEVICES="" string.
