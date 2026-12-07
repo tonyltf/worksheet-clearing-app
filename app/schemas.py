@@ -23,6 +23,7 @@ class DetectedRegion(BaseModel):
     height: int = Field(..., ge=1)
     area: int = Field(..., ge=1)
     action: RegionAction = "erase"
+    auto_kept: bool = False
 
 
 class PageResult(BaseModel):
@@ -57,6 +58,22 @@ class JobReprocessRequest(BaseModel):
     output_format: OutputFormat | None = None
     keep_regions: dict[int, list[int]] | None = None
     page: int | None = Field(default=None, ge=1)
+    learn_feedback: bool = True
+
+
+class FeedbackStatsResponse(BaseModel):
+    """Summary statistics for the persistent Keep/Erase learned feedback profile."""
+
+    keep_count: int = Field(default=0, ge=0)
+    erase_count: int = Field(default=0, ge=0)
+    updated_at: str = ""
+
+
+class PropagateKeepRequest(BaseModel):
+    """Request body for applying a page's Keep/Erase pattern across all other pages of a job."""
+
+    keep_ids: list[int] | None = None
+    include_global_profile: bool = False
 
 
 class JobSummary(BaseModel):
@@ -86,6 +103,7 @@ class JobStatusResponse(BaseModel):
     mode: OutputMode = "color_clean"
     sensitivity: float = Field(default=0.45, ge=0.1, le=0.9)
     auto_dewarp: bool = True
+    use_learned_profile: bool = True
     output_format: OutputFormat = "png"
     fit_a4: bool = False
     page_count: int = Field(default=0, ge=0)
@@ -93,6 +111,15 @@ class JobStatusResponse(BaseModel):
     results: list[PageResult] = Field(default_factory=list)
     pdf_url: str | None = None
     error: str | None = None
+
+
+class PropagateKeepResponse(BaseModel):
+    """Response returned after propagating a page's Keep/Erase pattern to remaining pages."""
+
+    job: JobStatusResponse
+    auto_kept_by_page: dict[int, list[int]] = Field(default_factory=dict)
+    total_auto_kept: int = Field(default=0, ge=0)
+    feedback: FeedbackStatsResponse
 
 
 class JobRecord(BaseModel):
@@ -107,6 +134,7 @@ class JobRecord(BaseModel):
     mode: OutputMode = "color_clean"
     sensitivity: float = 0.45
     auto_dewarp: bool = True
+    use_learned_profile: bool = True
     output_format: OutputFormat = "png"
     fit_a4: bool = False
     margin_mm: float = 0.0
@@ -164,6 +192,7 @@ class JobRecord(BaseModel):
             mode=self.mode,
             sensitivity=self.sensitivity,
             auto_dewarp=self.auto_dewarp,
+            use_learned_profile=self.use_learned_profile,
             output_format=self.output_format,
             fit_a4=self.fit_a4,
             page_count=len(self.input_files),

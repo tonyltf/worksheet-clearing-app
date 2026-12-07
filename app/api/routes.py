@@ -13,9 +13,11 @@ from fastapi.responses import FileResponse, Response
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.config import Settings, get_settings
+from app.pipeline.feedback import FeedbackProfileStore
 from app.pipeline.s1_dewarp import load_image_with_exif, render_pdf_pages
 from app.pipeline.s5_postprocess import export_pdf_bytes, export_png_bytes, fit_to_a4_canvas
 from app.schemas import (
+    FeedbackStatsResponse,
     JobCreateResponse,
     JobRecord,
     JobReprocessRequest,
@@ -23,9 +25,16 @@ from app.schemas import (
     JobSummary,
     OutputFormat,
     OutputMode,
+    PropagateKeepRequest,
+    PropagateKeepResponse,
 )
 from app.storage import JobStorage
-from app.worker.tasks import enqueue_job, enqueue_reprocess_job, ensure_fresh_job_pdf
+from app.worker.tasks import (
+    enqueue_job,
+    enqueue_reprocess_job,
+    ensure_fresh_job_pdf,
+    propagate_keep_pattern,
+)
 
 router = APIRouter(tags=["jobs"])
 
@@ -38,6 +47,22 @@ def _parse_bool(raw: object, default: bool) -> bool:
     if isinstance(raw, bool):
         return raw
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+@router.get("/feedback", response_model=FeedbackStatsResponse)
+def get_feedback_stats(
+    settings: Settings = Depends(get_settings),
+) -> FeedbackStatsResponse:
+    """Return learned Keep/Erase sample counts for the persistent feedback profile."""
+    return FeedbackStatsResponse(**FeedbackProfileStore(settings.storage_dir).stats())
+
+
+@router.delete("/feedback", response_model=FeedbackStatsResponse)
+def reset_feedback_profile(
+    settings: Settings = Depends(get_settings),
+) -> FeedbackStatsResponse:
+    """Clear all learned Keep/Erase preferences from the persistent feedback profile."""
+    return FeedbackStatsResponse(**FeedbackProfileStore(settings.storage_dir).clear())
 
 
 @router.get("/jobs", response_model=list[JobSummary])
@@ -109,6 +134,7 @@ async def create_job(
         )
 
     auto_dewarp = _parse_bool(form.get("auto_dewarp"), default=True)
+    use_learned_profile = _parse_bool(form.get("use_learned_profile"), default=True)
     fit_a4 = _parse_bool(form.get("fit_a4"), default=False)
     try:
         margin_mm = float(form.get("margin_mm", 0.0))
@@ -190,6 +216,7 @@ async def create_job(
         mode=mode,
         sensitivity=sensitivity,
         auto_dewarp=auto_dewarp,
+        use_learned_profile=use_learned_profile,
         output_format=output_format,
         fit_a4=fit_a4,
         margin_mm=margin_mm,
@@ -292,6 +319,9 @@ def reprocess_existing_job(
     target_pages = (
         [payload.page] if payload.page is not None else list(range(1, len(record.input_files) + 1))
     )
+    should_learn = bool(
+        payload.learn_feedback and payload.keep_regions is not None and not sensitivity_changed
+    )
     can_fast_composite = (
         not sensitivity_changed
         and settings.queue_mode == "inline"
@@ -314,6 +344,7 @@ def reprocess_existing_job(
             page=payload.page,
             settings=settings,
             sensitivity_changed=False,
+            learn_feedback=should_learn,
         )
         return updated_record.to_status_response(api_prefix=settings.api_prefix)
 
@@ -325,6 +356,7 @@ def reprocess_existing_job(
         keep_regions=payload.keep_regions,
         page=payload.page,
         sensitivity_changed=sensitivity_changed,
+        learn_feedback=should_learn,
         settings=settings,
     )
     return record.to_status_response(api_prefix=settings.api_prefix)
@@ -487,3 +519,48 @@ async def save_page_touchup(
     record.revision += 1
     storage.save_job(record)
     return record.to_status_response(api_prefix=settings.api_prefix)
+
+
+@router.post(
+    "/jobs/{job_id}/pages/{page}/propagate-keep",
+    response_model=PropagateKeepResponse,
+)
+def propagate_page_keep_pattern(
+    job_id: str,
+    page: int,
+    payload: PropagateKeepRequest,
+    settings: Settings = Depends(get_settings),
+) -> PropagateKeepResponse:
+    """Learn KEEP/ERASE signatures from one page and instantly auto-keep matches on other pages."""
+    storage = JobStorage(settings)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if record.status != "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Job must be completed before propagating patterns (status={record.status}).",
+        )
+    if page < 1 or page > len(record.results):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Page {page} not found")
+
+    try:
+        updated_record, auto_kept_by_page, feedback_stats = propagate_keep_pattern(
+            job_id=job_id,
+            source_page=page,
+            keep_ids=payload.keep_ids,
+            include_global_profile=payload.include_global_profile,
+            settings=settings,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return PropagateKeepResponse(
+        job=updated_record.to_status_response(api_prefix=settings.api_prefix),
+        auto_kept_by_page=auto_kept_by_page,
+        total_auto_kept=sum(len(ids) for ids in auto_kept_by_page.values()),
+        feedback=FeedbackStatsResponse(**feedback_stats),
+    )

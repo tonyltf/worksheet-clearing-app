@@ -41,10 +41,11 @@ worksheet-clearing-app/
 │       ├── s2_illumination.py   # Shadow & paper-tint normalization (diagram-preserving)
 │       ├── s3_segment.py        # Overlapping tile handwriting segmentation (4-class IS-Net ONNX / PyTorch / Heuristic)
 │       ├── s4_inpaint.py        # Rule protection, hysteresis dilation, region extraction & hybrid LaMa ONNX inpainting
-│       └── s5_postprocess.py    # Background whitening, bw_print, A4 scaling, PNG/multi-page PDF export
+│       ├── s5_postprocess.py    # Background whitening, bw_print, A4 scaling, PNG/multi-page PDF export
+│       └── feedback.py          # Persistent Keep/Erase visual signature learning & cross-page pattern matching
 ├── frontend/                    # React + TypeScript + Vite Web Studio
 ├── models/                      # Pretrained weights (segment_isnet.onnx, lama_fp32.onnx)
-└── tests/                       # Pytest suite (26 unit & integration tests)
+└── tests/                       # Pytest suite (41 unit & integration tests)
 ```
 
 ---
@@ -77,14 +78,14 @@ worksheet-clearing-app/
 ### Stage 4: Rule Protection, Mask Refinement, Region Extraction & Generative Inpainting (`s4_inpaint.py`)
 - **Printed-Rule Protection:** Detects thin, straight, neutral-black horizontal/vertical printed rules (answer underlines, box borders, section dividers) via directional morphological opening and guards them before hysteresis/dilation so underlines are never unexpectedly erased while still allowing colored/crossing strokes at intersections.
 - **Hysteresis & Mask Dilation:** Applies dual-threshold hysteresis stroke completion (`0.52 × threshold` weak support connected to strong seeds), sub-12 px speckle cleanup, ink-aware halo growth (blocked from high-confidence printed glyphs and rules), and `cv2.dilate` (`3×3` elliptical kernel, `iterations=1–3`) to enclose pencil/ink halos cleanly.
-- **Interactive Region Extraction:** Groups detected strokes into clickable bounding-box sections (`id, x, y, width, height, area, action`) and supports selectively excluding user-marked `keep` regions before inpainting.
+- **Interactive Region Extraction & Learned Keep/Erase Profile (`feedback.py`):** Groups detected strokes into clickable bounding-box sections (`id, x, y, width, height, area, action, auto_kept`) and supports selectively excluding user-marked `keep` regions before/after inpainting via instant cached compositing. Selective manual KEEP/ERASE edits update a persistent profile (`storage/feedback_profile.json`) of 14-dimensional visual/spatial region descriptors that automatically protect matching printed elements on future uploads (`use_learned_profile=true`) or across remaining pages of a multi-page workbook (`/propagate-keep`).
 - **Hybrid LaMa Inpainting:** Fills isolated strokes sitting purely on blank white paper with smooth local paper background (eliminating dark ink ghosts and speeding up CPU runs), and passes every stroke touching printed underlines, boxes, or text into native-resolution tiled **LaMa ONNX** (`models/lama_fp32.onnx`, or optional `simple-lama-inpainting` / line-preserving OpenCV fallback) to reconstruct broken lines and grid geometry.
 
 ### Stage 5: Print Post-Processing & Export (`s5_postprocess.py`)
 - **Output Modes:**
   - `color_clean` (Default): Preserves colored illustrations/headers while snapping near-white neutral paper pixels (`L > 240` in 8-bit CIELAB) to pure `#FFFFFF` for ink-saving printing.
   - `bw_print`: Converts to crisp high-contrast `#000000` ink on `#FFFFFF` background without amplifying faint gray residuals (`C=22`, `gray > 205 -> 255`).
-- **A4 Layout Formatting:** Fits output onto standard A4 canvas (`2480×3508` px at 300 DPI) with configurable print margins (`15 mm` default) and exports as lossless PNG or multi-page A4 PDF (`img2pdf`).
+- **A4 Layout Formatting:** Fits output onto standard A4 canvas (`2480×3508` px at 300 DPI) with configurable print margins (`0 mm` Full A4 default; optional `5 / 10 / 15 mm` borders) and exports as lossless PNG or multi-page A4 PDF (`img2pdf`).
 
 ---
 
@@ -96,6 +97,7 @@ worksheet-clearing-app/
   - `mode`: `"color_clean" | "bw_print"` (default: `"color_clean"`).
   - `sensitivity`: `float` (`0.1–0.9`, default: `0.45`).
   - `auto_dewarp`: `bool` (default: `true`).
+  - `use_learned_profile`: `bool` (default: `true`) — automatically auto-keep regions matching the persistent feedback profile.
   - `output_format`: `"png" | "pdf"` (default: `"png"`).
 - **Response (`202 Accepted`):**
 ```json
@@ -114,6 +116,7 @@ worksheet-clearing-app/
   "status": "processing | completed | failed",
   "progress": 100,
   "stage": "completed",
+  "use_learned_profile": true,
   "revision": 1,
   "results": [
     {
@@ -124,7 +127,7 @@ worksheet-clearing-app/
       "image_width": 1429,
       "image_height": 1980,
       "regions": [
-        { "id": 1, "x": 310, "y": 140, "width": 180, "height": 95, "area": 1840, "action": "erase" }
+        { "id": 1, "x": 310, "y": 140, "width": 180, "height": 95, "area": 1840, "action": "erase", "auto_kept": false }
       ]
     }
   ],
@@ -133,12 +136,20 @@ worksheet-clearing-app/
 ```
 
 ### `POST /api/v1/jobs/{job_id}/reprocess`
-- **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched), and optional `page` (`1`-indexed integer to update **only that single page**, or omitted to update all pages in parallel).
-- **Response (`202 Accepted`):** Updated `JobStatusResponse` (reuses cached Stage 2 & 3 intermediates, skips Stages 1–3, fans out per-page in Redis mode or runs concurrently via `PAGE_CONCURRENCY` in inline mode, and increments `revision` on completion).
+- **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched), `learn_feedback` (`bool`, default `true` — records selective Keep/Erase choices into `feedback_profile.json`), and optional `page` (`1`-indexed integer to update **only that single page**, or omitted to update all pages in parallel).
+- **Response (`202 Accepted`):** Updated `JobStatusResponse` (reuses cached Stage 2 & 3 intermediates, skips Stages 1–3, runs instant cached compositing when sensitivity did not change, and increments `revision` on completion).
+
+### `POST /api/v1/jobs/{job_id}/pages/{page}/propagate-keep`
+- **Request (`application/json`):** `{ "keep_ids": [1, 4], "include_global_profile": false }`.
+- **Response (`200 OK`):** Applies `keep_ids` on `page`, records selective feedback into `feedback_profile.json`, matches visually/spatially similar regions across all remaining pages of the job via instant cached compositing, and returns `{ "job", "auto_kept_by_page", "total_auto_kept", "feedback" }`.
+
+### `GET /api/v1/feedback` & `DELETE /api/v1/feedback`
+- `GET /api/v1/feedback`: Returns learned sample counts `{ "keep_count", "erase_count", "updated_at" }`.
+- `DELETE /api/v1/feedback`: Clears `storage/feedback_profile.json` and resets all learned counts to `0`.
 
 ### `POST /api/v1/jobs/{job_id}/pages/{page}/touchup`
 - **Request:** `multipart/form-data` with `file` (PNG exported from HTML5 Canvas).
-- **Response (`200 OK`):** Overwrites `page_{page}_clean.png`, refreshes the multi-page PDF if present, bumps `revision`, and returns updated `JobStatusResponse`.
+- **Response (`200 OK`):** Overwrites `page_{page}_clean.png`, refreshes the multi-page PDF lazily on download, bumps `revision`, and returns updated `JobStatusResponse`.
 
 ### `GET /api/v1/jobs` & `DELETE /api/v1/jobs/{job_id}`
 - `GET /api/v1/jobs?limit=50`: Lists persisted jobs from disk (`storage/*/job.json`) sorted newest-first (`job_id`, `title`, `created_at`, `status`, `page_count`, `mode`, `sensitivity`, `revision`, `thumbnail_url`).
@@ -151,7 +162,7 @@ worksheet-clearing-app/
 ---
 
 ## 5. Verification & Acceptance Criteria
-1. **Unit Tests (`pytest`):** All 5 pipeline stages pass isolated unit tests on synthetic fixtures (angled page, shadow gradient, colored diagrams, printed text, 2 px horizontal underlines, red/blue/pencil strokes, 300 DPI multi-page PDF rasterization, printed-rule guard, hysteresis completion, and region keep/erase filtering).
+1. **Unit Tests (`pytest`):** All 5 pipeline stages + feedback learning pass isolated unit tests on synthetic fixtures (angled page, shadow gradient, colored diagrams, printed text, 2 px horizontal underlines, red/blue/pencil strokes, 300 DPI multi-page PDF rasterization, printed-rule guard, hysteresis completion, region keep/erase filtering, contrastive auto-keep matching, and profile persistence).
 2. **Line Continuity Check:** On a synthetic test image where a handwritten stroke crosses a 2 px black horizontal underline, PSNR exceeds `30 dB` and SSIM exceeds `0.92` on both real ONNX LaMa and the OpenCV fallback.
-3. **API & Worker Integration Tests:** 2-page image batch upload, multi-page PDF upload, post-upload `/reprocess` (`sensitivity`, `mode`, `keep_regions`), `/pages/{page}/touchup` persistence, PNG/PDF downloads, and live Redis queue worker execution all pass.
+3. **API & Worker Integration Tests:** 2-page image batch upload, multi-page PDF upload, post-upload `/reprocess` (`sensitivity`, `mode`, `keep_regions`), `/pages/{page}/propagate-keep`, `/feedback` GET/DELETE, `/pages/{page}/touchup` persistence, PNG/PDF downloads, and live Redis queue worker execution all pass.
 4. **Browser Verification:** Upload a worksheet in the Web UI, verify split-screen comparison slider & mask overlay, test manual canvas touch-up tools, and verify 300 DPI A4 PNG download.

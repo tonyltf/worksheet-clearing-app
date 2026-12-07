@@ -15,8 +15,9 @@ Self-hosted web service and REST API for restoring photographed or scanned schoo
   5. **Print Post-Processing & A4 Export (`s5_postprocess.py`):** `color_clean` (snaps `L > 240` paper to `#FFFFFF` while preserving colors), `bw_print`, 300 DPI A4 canvas packing (`2480×3508` px with configurable extra border — defaults to `0 mm` Full A4 so already-A4 scans don't shrink, with `5 / 10 / 15 mm` presets for cropped camera captures), lossless PNG, and multi-page A4 PDF (`img2pdf`).
 - **Persistent Records & Session History:** Every uploaded worksheet is saved on disk under `storage/<job_id>/` and listed in the **Recent Worksheets** panel (survives browser refreshes and server restarts; active jobs also sync with `?job=<id>` in the URL).
 - **Instant Keep/Erase Compositing & Fast Re-Tuning:** Toggling detected sections between **ERASE** and **KEEP** or switching **Color Clean / B&W Print** composites directly against cached Stage 4 outputs in **< 0.2 s** (zero LaMa re-inference, lazy multi-page PDF rebuild). Adjusting **Sensitivity** (`0.10–0.90`) re-runs only Stages 4 & 5 on **This Page** or **All Pages**.
-- **Interactive Per-Section Erase / Keep Selector:** Click any tightly grouped region box, its `#ID ERASE/KEEP` headline badge, or any row in the synchronized side list (with an optional **Show exact mask** pixel overlay) to toggle between **ERASE** and **KEEP**.
-- **4-Tool Manual Touch-Up & Draw Studio:** HTML5 Canvas tools (`White Eraser`, `Restore Original`, `Draw Pen` with ink colors, and `Add Text`) with Undo/Redo/Reset; edits persist across page switches and are included in multi-page A4 PDF exports.
+- **Interactive Per-Section Erase / Keep Selector & Cross-Page Pattern Propagation:** Click any tightly grouped region box, its `#ID ERASE/KEEP` headline badge, or any row in the synchronized side list (with an optional **Show exact mask** pixel overlay) to toggle between **ERASE** and **KEEP**. On multi-page workbooks, click **Apply Pattern to All Pages** to learn from the current page's KEEP/ERASE selections and instantly auto-keep matching printed elements across all remaining pages via cached compositing.
+- **Persistent Learned Keep/Erase Profile (`storage/feedback_profile.json`):** Selective KEEP/ERASE clicks automatically teach a lightweight visual + spatial matcher (CIELAB ink color, chroma, stroke thickness, fill density, IS-Net probabilities, and margin corner position) that auto-protects matching recurring printed elements (`AUTO` badge) on future uploads — controllable via the upload **Learned Profile** toggle and **Reset** button.
+- **4-Tool Manual Touch-Up & Draw Studio:** HTML5 Canvas tools (`White Eraser`, `Restore Original`, `Draw Pen` with ink colors, and `Add Text`) with true-to-scale circular brush cursor preview, `[` / `]` resize shortcuts, and Undo/Redo/Reset; edits persist across page switches and are included in multi-page A4 PDF exports.
 
 ---
 
@@ -127,11 +128,14 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 | Method & Endpoint | Description |
 | --- | --- |
 | `GET /health` | Service status, active resolved `device` / `active_provider` / `available_providers`, and loaded ONNX model flags |
+| `GET /api/v1/feedback` | Inspect learned Keep/Erase sample counts stored in `storage/feedback_profile.json` |
+| `DELETE /api/v1/feedback` | Reset and clear all learned Keep/Erase preferences |
 | `GET /api/v1/jobs` | List saved worksheet records from disk (`storage/*/job.json`), newest first, with thumbnails and metadata |
-| `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`). Returns `202 Accepted` |
+| `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`, optional `use_learned_profile=true`). Returns `202 Accepted` |
 | `GET /api/v1/jobs/{job_id}` | Poll status, progress (`0–100`), active stage, `revision`, artifact URLs, and per-page detected `regions` |
 | `DELETE /api/v1/jobs/{job_id}` | Permanently delete a saved worksheet record and all its stored files |
-| `POST /api/v1/jobs/{job_id}/reprocess` | Re-apply `sensitivity`, `mode`, and/or `keep_regions` (single `page` or all pages) using cached Stage 2 & 3 intermediates |
+| `POST /api/v1/jobs/{job_id}/reprocess` | Re-apply `sensitivity`, `mode`, and/or `keep_regions` (single `page` or all pages) using cached Stage 2 & 3 intermediates and optionally learn selective Keep/Erase feedback |
+| `POST /api/v1/jobs/{job_id}/pages/{page}/propagate-keep` | Learn KEEP/ERASE signatures from one page and instantly auto-keep matching printed elements across all remaining pages via cached compositing |
 | `POST /api/v1/jobs/{job_id}/pages/{page}/touchup` | Save manual HTML5 Canvas edits for a page so multi-page PDF exports include them |
 | `GET /api/v1/jobs/{job_id}/files/{filename}` | Download an individual PNG or PDF artifact |
 | `GET /api/v1/jobs/{job_id}/result` | Download final cleaned page PNG or multi-page A4 PDF (`?format=png|pdf&page=1&fit_a4=true&margin_mm=0`) |
@@ -142,7 +146,7 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 ## Testing & Linting
 
 ```bash
-# Run all 36 unit & integration tests (Stages 1–5, runtime providers, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
+# Run all 41 unit & integration tests (Stages 1–5, feedback learning, runtime providers, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

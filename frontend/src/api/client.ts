@@ -11,6 +11,7 @@ export interface DetectedRegion {
   height: number;
   area: number;
   action: RegionAction;
+  auto_kept?: boolean;
 }
 
 export interface PageResult {
@@ -52,6 +53,7 @@ export interface JobStatusResponse {
   mode: OutputMode;
   sensitivity: number;
   auto_dewarp: boolean;
+  use_learned_profile?: boolean;
   output_format: OutputFormat;
   fit_a4: boolean;
   page_count: number;
@@ -61,12 +63,26 @@ export interface JobStatusResponse {
   error: string | null;
 }
 
+export interface FeedbackStatsResponse {
+  keep_count: number;
+  erase_count: number;
+  updated_at: string;
+}
+
+export interface PropagateKeepResponse {
+  job: JobStatusResponse;
+  auto_kept_by_page: Record<number, number[]>;
+  total_auto_kept: number;
+  feedback: FeedbackStatsResponse;
+}
+
 export interface ReprocessJobOptions {
   sensitivity?: number;
   mode?: OutputMode;
   outputFormat?: OutputFormat;
   keepRegions?: Record<number, number[]>;
   page?: number;
+  learnFeedback?: boolean;
 }
 
 export interface HealthResponse {
@@ -85,6 +101,7 @@ export interface CreateJobOptions {
   mode: OutputMode;
   sensitivity: number;
   autoDewarp: boolean;
+  useLearnedProfile?: boolean;
   outputFormat: OutputFormat;
 }
 
@@ -92,6 +109,22 @@ export async function fetchHealth(): Promise<HealthResponse> {
   const res = await fetch('/health');
   if (!res.ok) {
     throw new Error(`Healthcheck failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchFeedbackStats(): Promise<FeedbackStatsResponse> {
+  const res = await fetch('/api/v1/feedback');
+  if (!res.ok) {
+    throw new Error(`Failed loading learned profile stats (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function resetFeedbackProfile(): Promise<FeedbackStatsResponse> {
+  const res = await fetch('/api/v1/feedback', { method: 'DELETE' });
+  if (!res.ok) {
+    throw new Error(`Failed resetting learned profile (${res.status})`);
   }
   return res.json();
 }
@@ -121,6 +154,7 @@ export async function createClearingJob(options: CreateJobOptions): Promise<JobC
   form.append('mode', options.mode);
   form.append('sensitivity', options.sensitivity.toFixed(2));
   form.append('auto_dewarp', String(options.autoDewarp));
+  form.append('use_learned_profile', String(options.useLearnedProfile ?? true));
   form.append('output_format', options.outputFormat);
 
   const res = await fetch('/api/v1/jobs', {
@@ -144,6 +178,7 @@ export async function reprocessClearingJob(
   if (options.outputFormat !== undefined) body.output_format = options.outputFormat;
   if (options.keepRegions !== undefined) body.keep_regions = options.keepRegions;
   if (options.page !== undefined) body.page = options.page;
+  if (options.learnFeedback !== undefined) body.learn_feedback = options.learnFeedback;
 
   const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/reprocess`, {
     method: 'POST',
@@ -153,6 +188,30 @@ export async function reprocessClearingJob(
   if (!res.ok) {
     const detail = await res.text();
     throw new Error(`Reprocess failed (${res.status}): ${detail}`);
+  }
+  return res.json();
+}
+
+export async function propagateKeepPattern(
+  jobId: string,
+  page: number,
+  keepIds: number[],
+  includeGlobalProfile = false,
+): Promise<PropagateKeepResponse> {
+  const res = await fetch(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/pages/${page}/propagate-keep`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        keep_ids: keepIds,
+        include_global_profile: includeGlobalProfile,
+      }),
+    },
+  );
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Pattern propagation failed (${res.status}): ${detail}`);
   }
   return res.json();
 }

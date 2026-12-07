@@ -16,6 +16,11 @@ import redis
 from celery import Celery
 
 from app.config import Settings, get_settings
+from app.pipeline.feedback import (
+    FeedbackProfileStore,
+    extract_region_features,
+    predict_auto_keep_regions,
+)
 from app.pipeline.orchestrator import ProgressCallback, WorksheetPipeline
 from app.pipeline.s1_dewarp import load_image_with_exif
 from app.pipeline.s4_inpaint import (
@@ -132,9 +137,44 @@ def process_single_page(
     region_dicts, label_map = extract_mask_regions(page_result.dilated_mask)
     regions = [DetectedRegion.model_validate(item) for item in region_dicts]
 
+    effective_mask = page_result.dilated_mask
+    cleaned_bgr = page_result.cleaned_bgr
+
+    # Apply learned Keep/Erase profile automatically if enabled and populated
+    if record.use_learned_profile and regions:
+        profile_store = FeedbackProfileStore(settings.storage_dir)
+        descriptors = extract_region_features(
+            page_result.normalized_bgr,
+            page_result.prob_mask,
+            label_map,
+            regions,
+            printed_mask=page_result.printed_mask,
+        )
+        auto_keep_ids = set(profile_store.predict_auto_keep(descriptors))
+        if auto_keep_ids:
+            regions = [
+                r.model_copy(update={"action": "keep", "auto_kept": True})
+                if r.id in auto_keep_ids
+                else r
+                for r in regions
+            ]
+            effective_mask = apply_keep_regions(page_result.dilated_mask, label_map, auto_keep_ids)
+            inpainted_kept = composite_keep_regions(
+                page_result.normalized_bgr,
+                page_result.inpainted_bgr,
+                label_map,
+                auto_keep_ids,
+            )
+            cleaned_bgr = postprocess_worksheet(
+                inpainted_kept,
+                mode=record.mode,
+                fit_a4=record.fit_a4,
+                margin_mm=record.margin_mm,
+            )
+
     storage.save_output_bytes(job_id, orig_name, export_png_bytes(page_result.dewarped_bgr))
-    storage.save_output_bytes(job_id, mask_name, export_png_bytes(page_result.dilated_mask))
-    storage.save_output_bytes(job_id, clean_name, export_png_bytes(page_result.cleaned_bgr))
+    storage.save_output_bytes(job_id, mask_name, export_png_bytes(effective_mask))
+    storage.save_output_bytes(job_id, clean_name, export_png_bytes(cleaned_bgr))
     storage.save_output_bytes(job_id, norm_name, export_png_bytes(page_result.normalized_bgr))
     storage.save_output_bytes(job_id, prob_name, export_png_bytes(page_result.prob_mask))
     storage.save_output_bytes(job_id, labels_name, _encode_u16_png(label_map))
@@ -161,6 +201,7 @@ def reprocess_single_page(
     sensitivity_changed: bool,
     settings: Settings,
     pipeline: WorksheetPipeline,
+    learn_feedback: bool = False,
 ) -> PageResult:
     """Re-run Stages 4 & 5 on a single 1-indexed page using cached Stage 2 & 3 intermediates.
 
@@ -188,6 +229,8 @@ def reprocess_single_page(
     full_inpainted_path = storage.resolve_output_file(job_id, full_inpainted_name)
 
     keep_ids_for_page = set(record.keep_regions.get(page_index, []))
+    existing_page = next((r for r in record.results if r.page == page_index), None)
+    had_auto_kept = bool(existing_page and any(r.auto_kept for r in existing_page.regions))
 
     label_map: np.ndarray | None = None
     if not sensitivity_changed and labels_path is not None:
@@ -197,7 +240,6 @@ def reprocess_single_page(
 
     if label_map is not None:
         full_dilated_mask = (label_map > 0).astype(np.uint8) * 255
-        existing_page = next((r for r in record.results if r.page == page_index), None)
         if existing_page and existing_page.regions:
             regions = [
                 DetectedRegion(
@@ -208,6 +250,7 @@ def reprocess_single_page(
                     height=r.height,
                     area=r.area,
                     action="keep" if r.id in keep_ids_for_page else "erase",
+                    auto_kept=False if learn_feedback else (r.auto_kept and r.id in keep_ids_for_page),
                 )
                 for r in existing_page.regions
             ]
@@ -227,6 +270,26 @@ def reprocess_single_page(
         storage.save_output_bytes(
             job_id, f"page_{page_index}_region_labels.png", _encode_u16_png(label_map)
         )
+
+    # Record selective Keep/Erase choices into persistent feedback profile
+    # (Skip degenerate "Keep All" so keeping everything on a page never poisons future pages.)
+    if learn_feedback and not sensitivity_changed and regions:
+        selective_keep = 0 < len(keep_ids_for_page) < len(regions)
+        corrected_auto_keep = len(keep_ids_for_page) == 0 and had_auto_kept
+        if selective_keep or corrected_auto_keep:
+            descriptors = extract_region_features(
+                norm_bgr,
+                prob_mask,
+                label_map,
+                regions,
+                printed_mask=printed_mask,
+            )
+            FeedbackProfileStore(settings.storage_dir).record_page_feedback(
+                job_id=job_id,
+                page=page_index,
+                descriptors=descriptors,
+                keep_ids=keep_ids_for_page,
+            )
 
     effective_mask = apply_keep_regions(full_dilated_mask, label_map, keep_ids_for_page)
 
@@ -321,6 +384,9 @@ def process_job(
                     job_id, idx, record, cfg, active_pipeline, progress_callback=_on_progress
                 )
                 results_by_page[idx] = page_res
+                auto_kept = [r.id for r in page_res.regions if r.action == "keep"]
+                if auto_kept:
+                    record.keep_regions[idx] = auto_kept
                 record.results = [results_by_page[p] for p in sorted(results_by_page)]
                 storage.save_job(record)
         else:
@@ -343,6 +409,9 @@ def process_job(
                     page_res = fut.result()
                     with state_lock:
                         results_by_page[page_res.page] = page_res
+                        auto_kept = [r.id for r in page_res.regions if r.action == "keep"]
+                        if auto_kept:
+                            record.keep_regions[page_res.page] = auto_kept
                         completed_pages += 1
                         record.stage = (
                             "inpainting" if completed_pages < total_pages else "postprocessing"
@@ -382,6 +451,7 @@ def reprocess_job(
     settings: Settings | None = None,
     pipeline: WorksheetPipeline | None = None,
     sensitivity_changed: bool | None = None,
+    learn_feedback: bool = False,
 ) -> JobRecord:
     """Fast post-upload re-tuning for a single page or all pages (parallel in inline mode)."""
     cfg = settings or get_settings()
@@ -427,7 +497,15 @@ def reprocess_job(
 
         if max_workers <= 1:
             for done_idx, p in enumerate(target_pages, start=1):
-                res = reprocess_single_page(job_id, p, record, sensitivity_changed, cfg, active_pipeline)
+                res = reprocess_single_page(
+                    job_id,
+                    p,
+                    record,
+                    sensitivity_changed,
+                    cfg,
+                    active_pipeline,
+                    learn_feedback=learn_feedback,
+                )
                 results_by_page[p] = res
                 record.progress = min(96, 60 + int((done_idx / len(target_pages)) * 34))
                 record.results = [results_by_page[k] for k in sorted(results_by_page)]
@@ -450,6 +528,7 @@ def reprocess_job(
                         sensitivity_changed,
                         cfg,
                         active_pipeline,
+                        learn_feedback,
                     ): p
                     for p in target_pages
                 }
@@ -483,6 +562,163 @@ def reprocess_job(
         return record
 
 
+def propagate_keep_pattern(
+    job_id: str,
+    source_page: int,
+    keep_ids: list[int] | None = None,
+    include_global_profile: bool = False,
+    settings: Settings | None = None,
+    pipeline: WorksheetPipeline | None = None,
+) -> tuple[JobRecord, dict[int, list[int]], dict[str, object]]:
+    """Learn KEEP/ERASE signatures from ``source_page`` and auto-keep matches on all other pages.
+
+    Runs via instant cached compositing (~40ms/page) without re-running LaMa ONNX inpainting.
+    """
+    cfg = settings or get_settings()
+    storage = JobStorage(cfg)
+    record = storage.get_job(job_id)
+    if record is None:
+        raise FileNotFoundError(f"Job not found: {job_id}")
+
+    source_res = next((r for r in record.results if r.page == source_page), None)
+    if source_res is None:
+        raise ValueError(f"Page {source_page} not found in job {job_id}")
+
+    src_keep_set = (
+        {int(v) for v in keep_ids}
+        if keep_ids is not None
+        else set(record.keep_regions.get(source_page, []))
+    )
+
+    def _load_page_inputs(
+        p: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray] | None:
+        norm_p = storage.resolve_output_file(job_id, f"page_{p}_norm.png")
+        prob_p = storage.resolve_output_file(job_id, f"page_{p}_prob.png")
+        lbl_p = storage.resolve_output_file(job_id, f"page_{p}_region_labels.png")
+        if norm_p is None or prob_p is None or lbl_p is None:
+            return None
+        n_bgr = cv2.imread(str(norm_p), cv2.IMREAD_COLOR)
+        p_msk = cv2.imread(str(prob_p), cv2.IMREAD_GRAYSCALE)
+        l_map = cv2.imread(str(lbl_p), cv2.IMREAD_UNCHANGED)
+        if n_bgr is None or p_msk is None or l_map is None:
+            return None
+        prt_p = storage.resolve_output_file(job_id, f"page_{p}_printed.png")
+        prt_msk = cv2.imread(str(prt_p), cv2.IMREAD_GRAYSCALE) if prt_p is not None else None
+        return n_bgr, p_msk, prt_msk, l_map.astype(np.uint16)
+
+    src_loaded = _load_page_inputs(source_page)
+    if src_loaded is None:
+        raise RuntimeError(f"Cached intermediates missing for page {source_page}")
+
+    src_norm, src_prob, src_prt, src_labels = src_loaded
+    src_desc = extract_region_features(
+        src_norm, src_prob, src_labels, source_res.regions, printed_mask=src_prt
+    )
+
+    # First apply source_page's selection and record into global feedback store
+    merged_keep = dict(record.keep_regions)
+    merged_keep[source_page] = sorted(src_keep_set)
+    record.keep_regions = merged_keep
+
+    profile_store = FeedbackProfileStore(cfg.storage_dir)
+    if 0 < len(src_keep_set) < len(source_res.regions):
+        feedback_stats = profile_store.record_page_feedback(
+            job_id=job_id,
+            page=source_page,
+            descriptors=src_desc,
+            keep_ids=src_keep_set,
+        )
+    else:
+        feedback_stats = profile_store.stats()
+
+    keep_samples = [
+        {"features": d["features"], "cx": d["cx"], "cy": d["cy"]}
+        for rid, d in src_desc.items()
+        if rid in src_keep_set
+    ]
+    erase_samples = [
+        {"features": d["features"], "cx": d["cx"], "cy": d["cy"]}
+        for rid, d in src_desc.items()
+        if rid not in src_keep_set
+    ]
+    if include_global_profile:
+        global_data = profile_store.load()
+        keep_samples = list(keep_samples) + list(global_data["keep_samples"])
+        erase_samples = list(erase_samples) + list(global_data["erase_samples"])
+
+    active_pipeline = pipeline or get_shared_pipeline(cfg)
+    results_by_page: dict[int, PageResult] = {r.page: r for r in record.results}
+
+    # Re-composite source page with its updated keep set
+    results_by_page[source_page] = reprocess_single_page(
+        job_id,
+        source_page,
+        record,
+        sensitivity_changed=False,
+        settings=cfg,
+        pipeline=active_pipeline,
+        learn_feedback=False,
+    )
+
+    auto_kept_by_page: dict[int, list[int]] = {}
+    if keep_samples:
+        for page_res in record.results:
+            p = page_res.page
+            if p == source_page or not page_res.regions:
+                continue
+            loaded = _load_page_inputs(p)
+            if loaded is None:
+                continue
+            p_norm, p_prob, p_prt, p_labels = loaded
+            p_desc = extract_region_features(
+                p_norm, p_prob, p_labels, page_res.regions, printed_mask=p_prt
+            )
+            matched = predict_auto_keep_regions(
+                candidate_descriptors=p_desc,
+                keep_samples=keep_samples,
+                erase_samples=erase_samples,
+            )
+            if not matched:
+                continue
+
+            existing_keep = set(record.keep_regions.get(p, []))
+            newly_matched = sorted(set(matched) - existing_keep)
+            if not newly_matched:
+                continue
+            combined_keep = sorted(existing_keep | set(matched))
+            record.keep_regions[p] = combined_keep
+            auto_kept_by_page[p] = newly_matched
+
+            updated_page = reprocess_single_page(
+                job_id,
+                p,
+                record,
+                sensitivity_changed=False,
+                settings=cfg,
+                pipeline=active_pipeline,
+                learn_feedback=False,
+            )
+            matched_set = set(matched)
+            updated_page.regions = [
+                r.model_copy(update={"auto_kept": True})
+                if (r.id in matched_set and r.id not in existing_keep)
+                else r
+                for r in updated_page.regions
+            ]
+            results_by_page[p] = updated_page
+
+    record.results = [results_by_page[k] for k in sorted(results_by_page)]
+    if record.output_format == "pdf":
+        record.pdf_filename = "cleaned_worksheet.pdf"
+    record.revision += 1
+    record.status = "completed"
+    record.stage = "completed"
+    record.progress = 100
+    storage.save_job(record)
+    return record, auto_kept_by_page, feedback_stats
+
+
 # --- Redis Horizontal Page Fan-Out / Fan-In Helpers ---
 
 
@@ -501,6 +737,7 @@ def _enqueue_redis_page_tasks(
     kind: str,
     settings: Settings,
     sensitivity_changed: bool = False,
+    learn_feedback: bool = False,
 ) -> None:
     """Fan out one Redis queue message per target page and initialize atomic fan-in counters."""
     client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
@@ -523,6 +760,7 @@ def _enqueue_redis_page_tasks(
                 "job_id": job_id,
                 "page": p,
                 "sensitivity_changed": sensitivity_changed,
+                "learn_feedback": learn_feedback,
             }
         )
         pipe.rpush(settings.redis_queue_key, msg)
@@ -540,6 +778,7 @@ def _handle_redis_page_task(
     page_index = int(payload["page"])
     kind = str(payload.get("kind", "page_process"))
     sensitivity_changed = bool(payload.get("sensitivity_changed", False))
+    learn_feedback = bool(payload.get("learn_feedback", False))
 
     storage = JobStorage(settings)
     record = storage.get_job(job_id)
@@ -552,7 +791,13 @@ def _handle_redis_page_task(
     try:
         if kind == "page_reprocess":
             page_res = reprocess_single_page(
-                job_id, page_index, record, sensitivity_changed, settings, pipeline
+                job_id,
+                page_index,
+                record,
+                sensitivity_changed,
+                settings,
+                pipeline,
+                learn_feedback=learn_feedback,
             )
         else:
             page_res = process_single_page(job_id, page_index, record, settings, pipeline)
@@ -570,6 +815,11 @@ def _handle_redis_page_task(
                 PageResult.model_validate_json(raw_map[k]) for k in sorted(raw_map.keys(), key=int)
             ]
             latest.results = assembled
+            if kind != "page_reprocess":
+                for p_res in assembled:
+                    auto_kept = [r.id for r in p_res.regions if r.action == "keep"]
+                    if auto_kept:
+                        latest.keep_regions[p_res.page] = auto_kept
             if latest.output_format == "pdf":
                 if kind == "page_reprocess":
                     latest.pdf_filename = "cleaned_worksheet.pdf"
@@ -628,6 +878,7 @@ def enqueue_reprocess_job(
     keep_regions: dict[int, list[int]] | None = None,
     page: int | None = None,
     sensitivity_changed: bool = False,
+    learn_feedback: bool = False,
     settings: Settings | None = None,
 ) -> Future | None:
     """Fan out per-page reprocess tasks onto Redis or run asynchronously in inline pool."""
@@ -646,6 +897,7 @@ def enqueue_reprocess_job(
             kind="page_reprocess",
             settings=cfg,
             sensitivity_changed=sensitivity_changed,
+            learn_feedback=learn_feedback,
         )
         return None
     return _INLINE_EXECUTOR.submit(
@@ -659,6 +911,7 @@ def enqueue_reprocess_job(
         cfg,
         None,
         sensitivity_changed,
+        learn_feedback,
     )
 
 

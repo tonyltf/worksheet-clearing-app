@@ -14,10 +14,13 @@ interface RegionSelectorProps {
   keepIds: Set<number>;
   dirty: boolean;
   applying: boolean;
+  propagating?: boolean;
+  propagateNotice?: string | null;
   onToggleRegion: (regionId: number) => void;
   onEraseAll: () => void;
   onKeepAll: () => void;
   onApply: () => void;
+  onPropagateToAllPages?: () => void;
 }
 
 export const RegionSelector: React.FC<RegionSelectorProps> = ({
@@ -31,10 +34,13 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
   keepIds,
   dirty,
   applying,
+  propagating = false,
+  propagateNotice = null,
   onToggleRegion,
   onEraseAll,
   onKeepAll,
   onApply,
+  onPropagateToAllPages,
 }) => {
   const [hoveredId, setHoveredId] = useState<number | null>(null);
   const [filter, setFilter] = useState<RegionFilter>('all');
@@ -88,7 +94,8 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
             Show exact mask
           </label>
           <span className="tool-hint">
-            Only masked strokes inside a box are erased; printed text stays protected.
+            Keep/Erase clicks are learned automatically to protect similar printed elements on future
+            pages.
           </span>
         </div>
 
@@ -97,7 +104,7 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
             id="regions-erase-all-btn"
             type="button"
             className="btn btn-secondary btn-compact"
-            disabled={keepCount === 0 || applying}
+            disabled={keepCount === 0 || applying || propagating}
             onClick={onEraseAll}
           >
             Erase All
@@ -106,16 +113,28 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
             id="regions-keep-all-btn"
             type="button"
             className="btn btn-secondary btn-compact"
-            disabled={eraseCount === 0 || applying}
+            disabled={eraseCount === 0 || applying || propagating}
             onClick={onKeepAll}
           >
             Keep All
           </button>
+          {totalPages > 1 && onPropagateToAllPages && (
+            <button
+              id="regions-propagate-all-btn"
+              type="button"
+              className="btn btn-ink btn-compact"
+              disabled={keepCount === 0 || applying || propagating}
+              title="Learn from your KEEP vs. ERASE selections on this page and auto-keep matching printed elements across all remaining pages"
+              onClick={onPropagateToAllPages}
+            >
+              {propagating ? 'Matching Pages…' : 'Apply Pattern to All Pages'}
+            </button>
+          )}
           <button
             id="regions-apply-btn"
             type="button"
             className="btn btn-primary btn-compact"
-            disabled={!dirty || applying}
+            disabled={!dirty || applying || propagating}
             onClick={onApply}
           >
             {applying
@@ -126,6 +145,12 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
           </button>
         </div>
       </div>
+
+      {propagateNotice && (
+        <div className="propagate-notice-banner" id="propagate-notice-banner" role="status">
+          {propagateNotice}
+        </div>
+      )}
 
       {totalCount === 0 ? (
         <div className="region-empty-state">
@@ -153,6 +178,7 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
               <div className="region-overlay-layer" aria-label="Detected handwriting sections">
                 {overlayRegions.map((region, orderIdx) => {
                   const isKeep = keepIds.has(region.id);
+                  const isAutoKept = isKeep && Boolean(region.auto_kept);
                   const isHovered = hoveredId === region.id;
                   const leftPct = (region.x / imageWidth) * 100;
                   const topPct = (region.y / imageHeight) * 100;
@@ -173,7 +199,11 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
                         height: `${heightPct}%`,
                         zIndex: isHovered ? 200 : orderIdx + 2,
                       }}
-                      title={`Section #${region.id}: ${isKeep ? 'KEEP (click to erase)' : 'ERASE (click to keep)'}`}
+                      title={
+                        isAutoKept
+                          ? `Section #${region.id}: AUTO-KEPT by learned profile (click to erase)`
+                          : `Section #${region.id}: ${isKeep ? 'KEEP (click to erase)' : 'ERASE (click to keep)'}`
+                      }
                       aria-pressed={isKeep}
                       onMouseEnter={() => setHoveredId(region.id)}
                       onMouseLeave={() => setHoveredId((prev) => (prev === region.id ? null : prev))}
@@ -198,6 +228,7 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
                         }}
                       >
                         #{region.id} {isKeep ? 'KEEP' : 'ERASE'}
+                        {isAutoKept && <span className="auto-kept-tag">AUTO</span>}
                       </button>
                     </div>
                   );
@@ -243,6 +274,7 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
               ) : (
                 filteredListRegions.map((region) => {
                   const isKeep = keepIds.has(region.id);
+                  const isAutoKept = isKeep && Boolean(region.auto_kept);
                   const isHovered = hoveredId === region.id;
                   return (
                     <button
@@ -250,6 +282,11 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
                       id={`region-list-item-${region.id}`}
                       type="button"
                       className={`region-list-item ${isKeep ? 'keep' : 'erase'} ${isHovered ? 'highlighted' : ''}`}
+                      title={
+                        isAutoKept
+                          ? 'Auto-kept by learned Keep/Erase profile — click to erase'
+                          : undefined
+                      }
                       onMouseEnter={() => setHoveredId(region.id)}
                       onMouseLeave={() => setHoveredId((prev) => (prev === region.id ? null : prev))}
                       onFocus={() => setHoveredId(region.id)}
@@ -262,8 +299,11 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
                           {region.width}×{region.height}px
                         </span>
                       </span>
-                      <span className={`region-status-pill ${isKeep ? 'keep' : 'erase'}`}>
-                        {isKeep ? 'KEEP' : 'ERASE'}
+                      <span className="region-pill-group">
+                        {isAutoKept && <span className="auto-kept-tag auto-kept-tag-list">AUTO</span>}
+                        <span className={`region-status-pill ${isKeep ? 'keep' : 'erase'}`}>
+                          {isKeep ? 'KEEP' : 'ERASE'}
+                        </span>
                       </span>
                     </button>
                   );

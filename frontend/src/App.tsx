@@ -3,11 +3,15 @@ import {
   createClearingJob,
   deleteJobRecord,
   exportCanvasToA4,
+  fetchFeedbackStats,
   fetchHealth,
   fetchJobHistory,
   fetchJobStatus,
+  propagateKeepPattern,
   reprocessClearingJob,
+  resetFeedbackProfile,
   savePageTouchup,
+  type FeedbackStatsResponse,
   type HealthResponse,
   type JobStatusResponse,
   type JobSummary,
@@ -84,6 +88,10 @@ function sameKeepMaps(a: Record<number, number[]>, b: Record<number, number[]>):
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [feedbackStats, setFeedbackStats] = useState<FeedbackStatsResponse | null>(null);
+  const [useLearnedProfile, setUseLearnedProfile] = useState<boolean>(true);
+  const [resettingFeedback, setResettingFeedback] = useState<boolean>(false);
+
   const [history, setHistory] = useState<JobSummary[]>([]);
   const [historyLoading, setHistoryLoading] = useState<boolean>(true);
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
@@ -100,6 +108,8 @@ export function App() {
   const [retuneScope, setRetuneScope] = useState<'current' | 'all'>('current');
   const [keepRegionsMap, setKeepRegionsMap] = useState<Record<number, number[]>>({});
   const [reprocessing, setReprocessing] = useState<boolean>(false);
+  const [propagating, setPropagating] = useState<boolean>(false);
+  const [propagateNotice, setPropagateNotice] = useState<string | null>(null);
 
   // Export margin (0mm default avoids double borders on already-A4 flatbed scans)
   const [exportMarginMm, setExportMarginMm] = useState<number>(0);
@@ -125,12 +135,23 @@ export function App() {
     }
   }, []);
 
+  const refreshFeedbackStats = useCallback(async () => {
+    try {
+      const stats = await fetchFeedbackStats();
+      setFeedbackStats(stats);
+    } catch {
+      // Keep previous stats if offline
+    }
+  }, []);
+
   const handleOpenJob = useCallback(async (jobId: string) => {
     setError(null);
     setActivePageIndex(0);
     setViewerTab('compare');
     setTouchupStrokes(0);
     setReprocessing(false);
+    setPropagating(false);
+    setPropagateNotice(null);
     try {
       const loaded = await fetchJobStatus(jobId);
       setJob(loaded);
@@ -149,13 +170,14 @@ export function App() {
       .then(setHealth)
       .catch(() => setHealth(null));
     refreshHistory();
+    refreshFeedbackStats();
 
     const params = new URLSearchParams(window.location.search);
     const initialJobId = params.get('job');
     if (initialJobId) {
       handleOpenJob(initialJobId);
     }
-  }, [refreshHistory, handleOpenJob]);
+  }, [refreshHistory, refreshFeedbackStats, handleOpenJob]);
 
   useEffect(() => {
     if (!job || job.status === 'completed' || job.status === 'failed') {
@@ -172,6 +194,7 @@ export function App() {
           setTuneMode(updated.mode);
           setKeepRegionsMap(buildKeepMapFromJob(updated));
           refreshHistory();
+          refreshFeedbackStats();
         } else if (updated.status === 'failed') {
           setReprocessing(false);
           setError(updated.error || 'Processing failed.');
@@ -184,7 +207,21 @@ export function App() {
     }, 200);
 
     return () => window.clearInterval(timer);
-  }, [job, refreshHistory]);
+  }, [job, refreshHistory, refreshFeedbackStats]);
+
+  const handleResetFeedback = async () => {
+    if (resettingFeedback) return;
+    setResettingFeedback(true);
+    setError(null);
+    try {
+      const cleared = await resetFeedbackProfile();
+      setFeedbackStats(cleared);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset learned profile.');
+    } finally {
+      setResettingFeedback(false);
+    }
+  };
 
   const handleSubmit = async () => {
     if (files.length === 0) return;
@@ -193,6 +230,7 @@ export function App() {
     setActivePageIndex(0);
     setViewerTab('compare');
     setTouchupStrokes(0);
+    setPropagateNotice(null);
     setTuneSensitivity(sensitivity);
     setTuneMode(mode);
     setKeepRegionsMap({});
@@ -203,6 +241,7 @@ export function App() {
         mode,
         sensitivity,
         autoDewarp,
+        useLearnedProfile,
         outputFormat,
       });
       syncUrlJobId(created.job_id);
@@ -216,6 +255,7 @@ export function App() {
         mode,
         sensitivity,
         auto_dewarp: autoDewarp,
+        use_learned_profile: useLearnedProfile,
         output_format: outputFormat,
         fit_a4: false,
         page_count: created.page_count,
@@ -239,6 +279,7 @@ export function App() {
     if (!job || reprocessing) return;
     setError(null);
     setReprocessing(true);
+    setPropagateNotice(null);
     setTouchupStrokes(0);
 
     const sensitivityChanged = Math.abs(tuneSensitivity - job.sensitivity) > 0.001;
@@ -254,6 +295,7 @@ export function App() {
         mode: tuneMode,
         keepRegions: sensitivityChanged ? undefined : nextKeep,
         page: targetPage,
+        learnFeedback: !sensitivityChanged,
       });
       setJob(updated);
       if (updated.status === 'completed') {
@@ -262,6 +304,7 @@ export function App() {
         setTuneMode(updated.mode);
         setKeepRegionsMap(buildKeepMapFromJob(updated));
         refreshHistory();
+        refreshFeedbackStats();
       } else if (updated.status === 'failed') {
         setReprocessing(false);
         setError(updated.error || 'Reprocessing failed.');
@@ -269,6 +312,49 @@ export function App() {
     } catch (err) {
       setReprocessing(false);
       setError(err instanceof Error ? err.message : 'Failed to re-apply settings.');
+    }
+  };
+
+  const handlePropagateKeep = async () => {
+    const currentPage = job?.results[activePageIndex];
+    if (!job || !currentPage || propagating || reprocessing) return;
+    const sourceKeepIds = keepRegionsMap[currentPage.page] || [];
+    if (sourceKeepIds.length === 0) return;
+
+    setError(null);
+    setPropagating(true);
+    setPropagateNotice(null);
+    setTouchupStrokes(0);
+
+    try {
+      const resp = await propagateKeepPattern(
+        job.job_id,
+        currentPage.page,
+        sourceKeepIds,
+        useLearnedProfile,
+      );
+      setJob(resp.job);
+      setKeepRegionsMap(buildKeepMapFromJob(resp.job));
+      setFeedbackStats(resp.feedback);
+      refreshHistory();
+
+      const matchedPages = Object.keys(resp.auto_kept_by_page)
+        .map(Number)
+        .sort((a, b) => a - b);
+      if (resp.total_auto_kept > 0) {
+        const pageList = matchedPages.map((p) => `P${p}`).join(', ');
+        setPropagateNotice(
+          `Auto-kept ${resp.total_auto_kept} matching ${resp.total_auto_kept === 1 ? 'region' : 'regions'} across ${pageList} and updated your learned profile.`,
+        );
+      } else {
+        setPropagateNotice(
+          `Applied P${currentPage.page} selections and updated your learned profile. No additional matching regions were found on other pages.`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed propagating pattern across pages.');
+    } finally {
+      setPropagating(false);
     }
   };
 
@@ -280,9 +366,12 @@ export function App() {
     setViewerTab('compare');
     setTouchupStrokes(0);
     setReprocessing(false);
+    setPropagating(false);
+    setPropagateNotice(null);
     setKeepRegionsMap({});
     syncUrlJobId(null);
     refreshHistory();
+    refreshFeedbackStats();
   };
 
   const handleDeleteHistoryItem = async (jobId: string, event: MouseEvent<HTMLButtonElement>) => {
@@ -529,6 +618,37 @@ export function App() {
                       </button>
                     </div>
                   </div>
+
+                  {feedbackStats && feedbackStats.keep_count > 0 && (
+                    <div className="control-field" id="learned-profile-control">
+                      <span className="control-label">Learned Profile</span>
+                      <div className="feedback-control-row">
+                        <label
+                          className="checkbox-pill"
+                          htmlFor="use-learned-profile-checkbox"
+                          title={`Automatically protect printed elements matching ${feedbackStats.keep_count} learned KEEP and ${feedbackStats.erase_count} ERASE examples`}
+                        >
+                          <input
+                            id="use-learned-profile-checkbox"
+                            type="checkbox"
+                            checked={useLearnedProfile}
+                            onChange={(e) => setUseLearnedProfile(e.target.checked)}
+                          />
+                          Auto-keep ({feedbackStats.keep_count})
+                        </label>
+                        <button
+                          id="reset-learned-profile-btn"
+                          type="button"
+                          className="btn-link-reset"
+                          disabled={resettingFeedback}
+                          title="Clear all learned Keep/Erase preferences"
+                          onClick={handleResetFeedback}
+                        >
+                          {resettingFeedback ? 'Clearing…' : 'Reset'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <button
@@ -811,10 +931,13 @@ export function App() {
                   keepIds={activeKeepSet}
                   dirty={regionsDirty}
                   applying={reprocessing}
+                  propagating={propagating}
+                  propagateNotice={propagateNotice}
                   onToggleRegion={toggleRegion}
                   onEraseAll={() => setAllPageRegions('erase')}
                   onKeepAll={() => setAllPageRegions('keep')}
                   onApply={() => handleReprocess(keepRegionsMap, activePage.page)}
+                  onPropagateToAllPages={handlePropagateKeep}
                 />
               )}
 

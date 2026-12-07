@@ -324,3 +324,112 @@ def test_web_ui_serves_favicon_assets(tmp_path: Path) -> None:
         ico_resp = client.get("/favicon.ico")
         assert ico_resp.status_code == 200
         assert len(ico_resp.content) > 100
+
+
+def test_learned_feedback_profile_and_cross_page_pattern_propagation(tmp_path: Path) -> None:
+    import cv2
+
+    def _build_page(badge_text: str, red_y: int) -> np.ndarray:
+        page = np.full((900, 700, 3), 248, dtype=np.uint8)
+        # Printed black prompt
+        cv2.putText(page, "Question 1:", (60, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (22, 22, 22), 2)
+        # Teal recurring footer badge near bottom-left (detected by chromatic heuristic -> user KEEPs)
+        cv2.putText(page, badge_text, (40, 845), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (150, 130, 30), 3)
+        # Bright red teacher grading mark in middle-right (user ERASEs)
+        cv2.line(page, (460, red_y), (495, red_y + 35), (25, 30, 225), 4)
+        cv2.line(page, (495, red_y + 35), (565, red_y - 35), (25, 30, 225), 4)
+        return page
+
+    p1 = _build_page("(1B)", red_y=360)
+    p2 = _build_page("(2B)", red_y=410)
+    p3 = _build_page("(3B)", red_y=390)
+
+    settings = Settings(
+        storage_dir=tmp_path / "storage",
+        models_dir=tmp_path / "models",
+        queue_mode="inline",
+        inpaint_backend="opencv",
+    )
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        # Profile starts empty
+        stats0 = client.get("/api/v1/feedback")
+        assert stats0.status_code == 200
+        assert stats0.json()["keep_count"] == 0
+
+        # Job 1: 2-page workbook
+        resp1 = client.post(
+            "/api/v1/jobs",
+            files=[
+                ("files[]", ("wb_p1.png", export_png_bytes(p1), "image/png")),
+                ("files[]", ("wb_p2.png", export_png_bytes(p2), "image/png")),
+            ],
+            data={"mode": "color_clean", "auto_dewarp": "false", "output_format": "png"},
+        )
+        assert resp1.status_code == 202
+        job1_id = resp1.json()["job_id"]
+        job1 = _wait_for_completion(client, job1_id)
+        assert job1["status"] == "completed"
+
+        p1_regs = job1["results"][0]["regions"]
+        p2_regs = job1["results"][1]["regions"]
+        assert len(p1_regs) >= 2
+        assert len(p2_regs) >= 2
+
+        # Identify the bottom-left teal badge region on Page 1 (cy > 0.80)
+        badge_p1 = max(p1_regs, key=lambda r: r["y"])
+        badge_p2 = max(p2_regs, key=lambda r: r["y"])
+        assert badge_p1["y"] > 700
+        assert badge_p2["y"] > 700
+
+        # Propagate Page 1 KEEP pattern to all other pages of Job 1
+        prop_resp = client.post(
+            f"/api/v1/jobs/{job1_id}/pages/1/propagate-keep",
+            json={"keep_ids": [badge_p1["id"]], "include_global_profile": False},
+        )
+        assert prop_resp.status_code == 200
+        prop_data = prop_resp.json()
+        assert prop_data["total_auto_kept"] >= 1
+        assert badge_p2["id"] in prop_data["auto_kept_by_page"].get(
+            "2", prop_data["auto_kept_by_page"].get(2, [])
+        )
+        assert prop_data["feedback"]["keep_count"] >= 1
+        assert prop_data["feedback"]["erase_count"] >= 1
+
+        # Verify Page 2 badge region is now action="keep" & auto_kept=True while red mark stays erase
+        p2_after = prop_data["job"]["results"][1]["regions"]
+        p2_badge_after = next(r for r in p2_after if r["id"] == badge_p2["id"])
+        assert p2_badge_after["action"] == "keep"
+        assert p2_badge_after["auto_kept"] is True
+        p2_red_after = [r for r in p2_after if r["id"] != badge_p2["id"]]
+        assert all(r["action"] == "erase" for r in p2_red_after)
+
+        # Job 2: Upload a brand new worksheet page with use_learned_profile=true
+        resp2 = client.post(
+            "/api/v1/jobs",
+            files=[("files[]", ("wb_p3.png", export_png_bytes(p3), "image/png"))],
+            data={
+                "mode": "color_clean",
+                "auto_dewarp": "false",
+                "output_format": "png",
+                "use_learned_profile": "true",
+            },
+        )
+        assert resp2.status_code == 202
+        job2_id = resp2.json()["job_id"]
+        job2 = _wait_for_completion(client, job2_id)
+        assert job2["status"] == "completed"
+        assert job2["use_learned_profile"] is True
+
+        p3_regs = job2["results"][0]["regions"]
+        badge_p3 = max(p3_regs, key=lambda r: r["y"])
+        assert badge_p3["action"] == "keep"
+        assert badge_p3["auto_kept"] is True
+        assert all(r["action"] == "erase" for r in p3_regs if r["id"] != badge_p3["id"])
+
+        # Reset feedback profile clears learned counts
+        reset_resp = client.delete("/api/v1/feedback")
+        assert reset_resp.status_code == 200
+        assert reset_resp.json()["keep_count"] == 0
+        assert reset_resp.json()["erase_count"] == 0
