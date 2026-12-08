@@ -41,6 +41,7 @@ class Settings(BaseSettings):
 
     # Inference & scaling settings
     device: DeviceType = "auto"
+    segment_device: DeviceType | None = None
     lama_device: DeviceType | None = None
     tile_size: int = Field(default=512, ge=256, le=2048)
     tile_overlap: int = Field(default=64, ge=16, le=256)
@@ -50,12 +51,16 @@ class Settings(BaseSettings):
     page_concurrency: int = Field(default=2, ge=1, le=16)
     ort_intra_op_num_threads: int = Field(default=0, ge=0, le=64)
 
-    @field_validator("lama_device", mode="before")
+    @field_validator("segment_device", "lama_device", mode="before")
     @classmethod
-    def _empty_lama_device_to_none(cls, v: object) -> object:
+    def _empty_device_override_to_none(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():
             return None
         return v
+
+    def resolve_segment_device(self) -> DeviceType:
+        """Return effective inference device for Stage 3 IS-Net segmentation."""
+        return self.segment_device if self.segment_device is not None else self.device
 
     def resolve_lama_device(self) -> DeviceType:
         """Return effective inference device for Stage 4 LaMa ONNX."""

@@ -93,6 +93,7 @@ Configure via environment variables or a `.env` file in the repo root (loaded au
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DEVICE` | `auto` | Inference device: `auto` (picks first available GPU EP, else CPU), `cpu`, `cuda` (NVIDIA), `rocm` / `migraphx` (AMD ROCm on Linux), or `dml` (Windows DirectML) |
+| `SEGMENT_DEVICE` | *(inherits `DEVICE`)* | Optional per-stage device override for Stage 3 IS-Net ONNX (e.g. `SEGMENT_DEVICE=cpu` if MIGraphX has IS-Net parity issues while keeping LaMa on GPU) |
 | `LAMA_DEVICE` | *(inherits `DEVICE`)* | Optional per-stage device override for Stage 4 LaMa ONNX (e.g. `LAMA_DEVICE=cpu` if a GPU EP has `DFT`/inpainting artifacts while keeping Stage 3 IS-Net on GPU) |
 | `INPAINT_BACKEND` | `auto` | `auto` (uses LaMa ONNX if present), `onnx`, `simple_lama`, or `opencv` (fast ~1–2 s CPU fallback with line bridging) |
 | `QUEUE_MODE` | `inline` | `inline` (single-process multi-page thread pool) or `redis` (horizontal page-level fan-out/fan-in across workers) |
@@ -100,6 +101,7 @@ Configure via environment variables or a `.env` file in the repo root (loaded au
 | `ORT_INTRA_OP_NUM_THREADS` | `0` | ONNX Runtime CPU threads per session (`0` = auto-balanced across `PAGE_CONCURRENCY` in inline mode) |
 | `DATABASE_PATH` | `<storage>/clearsheet.db` | Optional override path for the WAL-mode SQLite metadata database (jobs & learned feedback) |
 | `MIGRAPHX_CACHE_DIR` | `<storage>/.migraphx_cache` | Persistent directory for per-model compiled AMD MIGraphX `.mxr` graphs (avoids recompiling after restarts) |
+| `MIOPEN_FIND_MODE` | `FAST` *(ROCm image)* | MIOpen conv solver mode (`FAST` uses heuristics + persisted `/data/storage/.miopen_cache` DB to avoid slow cold tuning) |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URI when `QUEUE_MODE=redis` |
 | `TILE_SIZE` | `512` | Base tile size (`512` or `1024`; dynamic IS-Net auto-uses `1024` on pages `>= 1024 px` and stays static `1024` on MIGraphX) |
 | `TILE_OVERLAP` | `64` | Overlap in pixels between adjacent tiles |
@@ -113,7 +115,7 @@ Configure via environment variables or a `.env` file in the repo root (loaded au
 
 ClearSheet uses ONNX Runtime execution providers configured via `DEVICE` (in `.env` or environment). Setting `DEVICE=rocm` (or `cuda`/`dml`) by itself only selects the provider if the matching GPU-enabled ONNX Runtime wheel and GPU device nodes are present — otherwise ClearSheet logs a warning and falls back safely to `CPUExecutionProvider`.
 
-Verify the active provider at any time via `GET /health` (`device`, `configured_device`, `active_provider`, `available_providers`) or by hovering the status pill in the Web UI header.
+Verify the active provider at any time via `GET /health` (`device`, `configured_device`, `segment_device`, `lama_device`, `active_provider`, `available_providers`) or by hovering the status pill in the Web UI header.
 
 ### 1. AMD Radeon / ROCm 7.2+ (MIGraphX — Fedora & Ubuntu)
 
@@ -139,16 +141,16 @@ podman compose -f docker-compose.yml -f compose.rocm.yml logs -f worker
 ```
 
 **Important ROCm / Podman notes:**
-- **First-run MIGraphX warmup (30–120 s):** On the very first job, `MIGraphXExecutionProvider` compiles IS-Net and LaMa ONNX graphs in FP32 (`migraphx_fp16_enable=0`) into isolated per-model subdirectories under `/data/storage/.migraphx_cache/<model_stem>`. Subsequent pages and container restarts load the cached `.mxr` graphs immediately.
-- **Verifying GPU numerical parity:** If you ever see visual smearing on a particular AMD GPU architecture, run the parity check inside the worker container:
+- **First-run MIGraphX & MIOpen warmup (30–120 s):** On the very first job, `MIGraphXExecutionProvider` compiles IS-Net and LaMa ONNX graphs in FP32 (`migraphx_fp16_enable=0`) into isolated per-model subdirectories under `/data/storage/.migraphx_cache/<model_stem>` and caches MIOpen kernels under `/data/storage/.miopen_cache` (with `MIOPEN_FIND_MODE=FAST`). Subsequent pages and container restarts load the cached graphs immediately.
+- **Verifying GPU numerical parity:** If you ever see visual smearing on a particular AMD GPU architecture, run the parity check via a one-off container (avoids rootless `crun` `oom_score_adj` permission errors on `podman exec`):
   ```bash
-  podman compose -f docker-compose.yml -f compose.rocm.yml exec worker python scripts/verify_ort_parity.py
+  podman compose -f docker-compose.yml -f compose.rocm.yml run --rm --no-deps worker python scripts/verify_ort_parity.py
   ```
-  If `lama_fp32.onnx` reports `MISMATCH` (due to LaMa's `DFT`/reflection-pad ops on your ROCm driver), set `LAMA_DEVICE=cpu` in `.env` to keep Stage 3 IS-Net GPU-accelerated while running Stage 4 LaMa cleanly on CPU.
+  The script tests both `segment_isnet.onnx` (softmax probability parity) and `lama_fp32.onnx` (pixel MAE) against CPU and prints the exact `.env` recommendation (`SEGMENT_DEVICE=cpu`, `LAMA_DEVICE=cpu`, or `DEVICE=cpu`) if either model mismatches on your GPU driver.
 - **Fedora / `docker-compose` + rootless Podman group passthrough:** `compose.rocm.yml` uses the standard OCI annotation `run.oci.keep_original_groups: "1"` (instead of Podman-CLI-only `group_add: [keep-groups]`), so it works cleanly even when `podman compose` delegates to Docker's `docker-compose` plugin. If your Compose plugin strips `annotations` and you see permission errors on `/dev/kfd`, either add `annotations = ["run.oci.keep_original_groups=1"]` under `[containers]` in `~/.config/containers/containers.conf` or install native `podman-compose`.
 - **SELinux (Fedora/RHEL):** `compose.rocm.yml` sets `security_opt: [label=disable]` so containers can access `/dev/kfd` and `./models` out of the box. Alternatively, run `sudo setsebool -P container_use_devices 1` and remove `label=disable`.
 - **Optional `.env` overrides:** Add `HSA_OVERRIDE_GFX_VERSION=11.0.0` (only if your Radeon/Ryzen iGPU needs an architecture override) or `ROCR_VISIBLE_DEVICES=0` in `.env` — `compose.rocm.yml` forwards both automatically.
-- **Expected `/health` output:** `"device": "rocm"`, `"active_provider": "MIGraphXExecutionProvider"`.
+- **Expected `/health` output:** `"device": "migraphx"`, `"active_provider": "MIGraphXExecutionProvider"`.
 
 #### Option B — Native Host `.venv` (Linux)
 ```bash
@@ -219,7 +221,7 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 ## Testing & Linting
 
 ```bash
-# Run all 49 unit & integration tests (Stages 1–5, box/circled/operator guards, SQLite metadata & migration, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
+# Run all 50 unit & integration tests (Stages 1–5, box/circled/operator guards, SQLite metadata & migration, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

@@ -94,3 +94,17 @@ def test_migraphx_cache_dir_provider_options(tmp_path: Path) -> None:
         ),
         "CPUExecutionProvider",
     ]
+
+
+def test_per_stage_device_overrides_in_settings() -> None:
+    from app.config import Settings
+
+    inherited = Settings(device="rocm", segment_device="", lama_device="  ")  # type: ignore[arg-type]
+    assert inherited.segment_device is None
+    assert inherited.lama_device is None
+    assert inherited.resolve_segment_device() == "rocm"
+    assert inherited.resolve_lama_device() == "rocm"
+
+    split = Settings(device="rocm", segment_device="cpu", lama_device="rocm")
+    assert split.resolve_segment_device() == "cpu"
+    assert split.resolve_lama_device() == "rocm"

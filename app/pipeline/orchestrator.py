@@ -63,7 +63,7 @@ class WorksheetPipeline:
         if self._segment_backend is None:
             self._segment_backend = load_segmentation_backend(
                 model_path=self.settings.resolve_segment_model(),
-                device=self.settings.device,
+                device=self.settings.resolve_segment_device(),
                 intra_op_num_threads=self.settings.resolve_ort_threads(),
             )
         return self._segment_backend

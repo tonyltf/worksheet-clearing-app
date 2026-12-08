@@ -22,10 +22,14 @@ RUN npm run build
 FROM ${ROCM_BASE_IMAGE} AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    HOME="/tmp" \
+    HOME="/home/appuser" \
+    XDG_CACHE_HOME="/data/storage/.cache" \
     STORAGE_DIR="/data/storage" \
     MODELS_DIR="/app/models" \
     MIGRAPHX_CACHE_DIR="/data/storage/.migraphx_cache" \
+    MIOPEN_CUSTOM_CACHE_DIR="/data/storage/.miopen_cache" \
+    MIOPEN_USER_DB_PATH="/data/storage/.miopen_cache" \
+    MIOPEN_FIND_MODE="FAST" \
     QUEUE_MODE="inline" \
     DEVICE="rocm" \
     INPAINT_BACKEND="auto" \
@@ -52,17 +56,29 @@ COPY --from=frontend-builder /web/dist ./frontend/dist
 RUN python scripts/install_rocm_deps.py
 
 # Entrypoint unsets empty optional ROCm env vars forwarded from Compose/.env so libhsa never
-# receives an empty HSA_OVERRIDE_GFX_VERSION="" or ROCR_VISIBLE_DEVICES="" string.
+# receives an empty HSA_OVERRIDE_GFX_VERSION="" or ROCR_VISIBLE_DEVICES="" string, ensures
+# writable persistent MIGraphX/MIOpen cache dirs on mounted volumes, and invalidates stale .mxr
+# files once if they were compiled before MIOpen had a writable cache directory.
 RUN printf '%s\n' \
     '#!/bin/sh' \
     '[ -z "${HSA_OVERRIDE_GFX_VERSION:-}" ] && unset HSA_OVERRIDE_GFX_VERSION' \
     '[ -z "${ROCR_VISIBLE_DEVICES:-}" ] && unset ROCR_VISIBLE_DEVICES' \
+    '[ -z "${MIOPEN_FIND_MODE:-}" ] && unset MIOPEN_FIND_MODE' \
+    'CACHE_MIGX="${MIGRAPHX_CACHE_DIR:-/data/storage/.migraphx_cache}"' \
+    'CACHE_MIOPEN="${MIOPEN_CUSTOM_CACHE_DIR:-/data/storage/.miopen_cache}"' \
+    'CACHE_MIOPEN_DB="${MIOPEN_USER_DB_PATH:-/data/storage/.miopen_cache}"' \
+    'CACHE_XDG="${XDG_CACHE_HOME:-/data/storage/.cache}"' \
+    'mkdir -p "$CACHE_MIGX" "$CACHE_MIOPEN" "$CACHE_MIOPEN_DB" "$CACHE_XDG" 2>/dev/null || true' \
+    'if [ ! -f "$CACHE_MIGX/.miopen_v1" ]; then' \
+    '  rm -rf "$CACHE_MIGX"/* 2>/dev/null || true' \
+    '  touch "$CACHE_MIGX/.miopen_v1" 2>/dev/null || true' \
+    'fi' \
     'exec "$@"' \
     > /usr/local/bin/rocm-entrypoint.sh \
     && chmod +x /usr/local/bin/rocm-entrypoint.sh
 
 # Group-0 writable layout supports fixed non-root UID 10001 and rootless Podman --group-add keep-groups
-RUN mkdir -p /data/storage/.migraphx_cache /app/models /home/appuser \
+RUN mkdir -p /data/storage/.migraphx_cache /data/storage/.miopen_cache /data/storage/.cache /app/models /home/appuser \
     && chown -R 10001:0 /app /data /home/appuser \
     && chmod -R g=u /app /data /home/appuser
 

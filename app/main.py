@@ -52,10 +52,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             device=cfg.device,
             available=available_providers,
         )
+        segment_device, _ = describe_active_device(
+            device=cfg.resolve_segment_device(),
+            available=available_providers,
+        )
+        lama_device, _ = describe_active_device(
+            device=cfg.resolve_lama_device(),
+            available=available_providers,
+        )
         return {
             "status": "ok",
             "device": active_device,
             "configured_device": cfg.device,
+            "segment_device": segment_device,
+            "lama_device": lama_device,
             "active_provider": resolved_providers[0] if resolved_providers else "CPUExecutionProvider",
             "available_providers": available_providers,
             "queue_mode": cfg.queue_mode,
