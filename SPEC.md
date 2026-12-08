@@ -32,7 +32,7 @@ worksheet-clearing-app/
 │   └── verify_ort_parity.py     # Verifies GPU EP vs CPU numerical parity on IS-Net & LaMa
 ├── app/
 │   ├── main.py                  # FastAPI entrypoint (lifespan recovery, /health, frontend static mount)
-│   ├── config.py                # Env/.env settings (model paths, device, SQLite path, MIGraphX cache, tile size, PDF DPI)
+│   ├── config.py                # Env/.env settings (model paths, DEVICE/SEGMENT_DEVICE/LAMA_DEVICE, SQLite path, MIGraphX/MIOpen caches, tile size, PDF DPI)
 │   ├── db.py                    # WAL-mode SQLite metadata database (jobs + feedback_samples + legacy JSON auto-migration)
 │   ├── events.py                # Dual-mode SSE broker (Redis Pub/Sub + in-process asyncio.Queue)
 │   ├── schemas.py               # Pydantic v2 API, region, and job state models
@@ -52,7 +52,7 @@ worksheet-clearing-app/
 │       └── feedback.py          # Persistent Keep/Erase visual signature learning (SQLite) & cross-page pattern matching
 ├── frontend/                    # React + TypeScript + Vite Web Studio
 ├── models/                      # Pretrained weights (segment_isnet.onnx, lama_fp32.onnx)
-└── tests/                       # Pytest suite (49 unit & integration tests)
+└── tests/                       # Pytest suite (50 unit & integration tests)
 ```
 
 ---
@@ -77,14 +77,15 @@ worksheet-clearing-app/
 ### Stage 3: Semantic Handwriting Segmentation (`s3_segment.py`)
 - **Model:** Supports ONNX Runtime or PyTorch inference using a 4-class Dichotomous Image Segmentation (**IS-Net**, `guoguo27/handwriting-segmenter` fine-tuned from `Inoob/DIS-Handwriting-Remover`, Apache-2.0) or DeepLabv3+ model, plus a chromatic/graphite heuristic fallback.
   - 4-class IS-Net predicts `{0: background, 1: printed, 2: handwriting, 3: handwriting-over-print}` and returns both handwriting probability (`p[2] + p[3]`, fused with thin chromatic pen detection) and printed-text probability (`p[1]`) in a single pass.
+  - Protects solid colored illustrations, narrow pastel equation banners, and collinear machine-spaced colored dotted dividers while preserving genuine crossing pen strokes (e.g. red checkmarks crossing colored shapes).
 - **Tiled Inference:**
-  - Never downscales the full page; slices into overlapping tiles (`512×512` or `1024×1024`, `overlap = 64` px) with 2D Hann-tapered blending weights along overlap borders to eliminate seam artifacts.
+  - Never downscales the full page; slices into overlapping tiles (`512×512` or `1024×1024`, `overlap = 64` px; pinned to static `1024×1024` on `MIGraphXExecutionProvider` to avoid dynamic-shape recompilation) with 2D Hann-tapered blending weights along overlap borders to eliminate seam artifacts.
   - Outputs a single-channel probability mask (`0–255`, `uint8`) where foreground = handwritten pencil/pen strokes and grading marks, and background = paper + printed text/lines.
 - **Sensitivity Parameter:** Exposes `threshold` (`0.1` to `0.9`, default `0.45`) tunable both at upload time and post-upload via `/reprocess`.
 
 ### Stage 4: Rule Protection, Mask Refinement, Region Extraction & Generative Inpainting (`s4_inpaint.py`)
-- **Printed-Rule Protection:** Detects thin, straight, neutral-black horizontal/vertical printed rules (answer underlines, box borders, section dividers) via directional morphological opening and guards them before hysteresis/dilation so underlines are never unexpectedly erased while still allowing colored/crossing strokes at intersections.
-- **Hysteresis & Mask Dilation:** Applies dual-threshold hysteresis stroke completion (`0.52 × threshold` weak support connected to strong seeds), sub-12 px speckle cleanup, ink-aware halo growth (blocked from high-confidence printed glyphs and rules), and `cv2.dilate` (`3×3` elliptical kernel, `iterations=1–3`) to enclose pencil/ink halos cleanly.
+- **Printed-Rule, Box, Circled-Number & Operator Protection:** Detects skew-tolerant (`±2°`) thin neutral-black horizontal/vertical printed rules, verifies 4-wall rectangular fill-in-the-blank answer boxes (`[ ]`) so box borders stay strictly separated from interior handwritten answers, and guards printed circled question numbers (`①–⑳`) and printed math operators (`+`, `-`, `=`, `×`, `÷`, `→`) between boxes before hysteresis and dilation while still allowing genuine colored pen crossings.
+- **Hysteresis & Mask Dilation:** Applies dual-threshold hysteresis stroke completion (`0.60 × threshold` weak support connected to strong seeds), resolution-scaled speckle cleanup, crisp-black printed-glyph guarding, ink-aware halo growth (blocked from protected rules/boxes/glyphs), and `cv2.dilate` (`3×3` elliptical kernel, `iterations=1–3`) to enclose pencil/ink halos cleanly.
 - **Interactive Region Extraction & Learned Keep/Erase Profile (`feedback.py`):** Groups detected strokes into clickable bounding-box sections (`id, x, y, width, height, area, action, auto_kept`) and supports selectively excluding user-marked `keep` regions before/after inpainting via instant cached compositing. Selective manual KEEP/ERASE edits update a persistent SQLite table (`feedback_samples` inside `storage/clearsheet.db`) of 14-dimensional visual/spatial region descriptors that automatically protect matching printed elements on future uploads (`use_learned_profile=true`) or across remaining pages of a multi-page workbook (`/propagate-keep`).
 - **Hybrid LaMa Inpainting:** Fills isolated strokes sitting purely on blank white paper with smooth local paper background (eliminating dark ink ghosts and speeding up CPU runs), and passes every stroke touching printed underlines, boxes, or text into native-resolution tiled **LaMa ONNX** (`models/lama_fp32.onnx`, or optional `simple-lama-inpainting` / line-preserving OpenCV fallback) to reconstruct broken lines and grid geometry.
 
