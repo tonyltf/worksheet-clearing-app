@@ -10,10 +10,15 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from app.pipeline.color_context import PageColorContext
+from app.pipeline.layout_prior import DocLayoutPrior
 from app.pipeline.runtime import DeviceType, create_ort_session
 
 
-def detect_printed_graphic_zones(image_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def detect_printed_graphic_zones(
+    image_bgr: np.ndarray,
+    color_ctx: PageColorContext | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Detect printed colored illustrations and uniform pastel shaded panels.
 
     Returns:
@@ -26,9 +31,13 @@ def detect_printed_graphic_zones(image_bgr: np.ndarray) -> tuple[np.ndarray, np.
           excluded so handwriting inside answer boxes is unaffected.
     """
     h, w = image_bgr.shape[:2]
-    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    l_ch = lab[:, :, 0]
-    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+    ctx = (
+        color_ctx
+        if (color_ctx is not None and color_ctx.shape == (h, w))
+        else PageColorContext.from_bgr(image_bgr)
+    )
+    l_ch = ctx.l_ch
+    chroma = ctx.chroma
 
     scale = max(w, h) / 1000.0
     # Cap k_panel so narrow pastel equation banners surrounding white answer boxes survive at 300 DPI
@@ -571,6 +580,53 @@ def load_segmentation_backend(
     return HeuristicHandwritingBackend()
 
 
+def _apply_global_context_prior(
+    image: np.ndarray,
+    backend: OnnxSegmentationBackend,
+    effective_tile: int,
+    prob_u8: np.ndarray,
+    printed_u8: np.ndarray | None,
+    chroma_full: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Run one static-shape full-page overview pass to suppress large-scale printed false positives.
+
+    Uses the exact same ``effective_tile x effective_tile`` input shape as native tiles so
+    MIGraphX never recompiles, and only damps ambiguous local predictions where the full-page
+    context is strongly confident the region is printed (never suppresses high-confidence
+    handwriting or vivid chromatic pen strokes).
+    """
+    orig_h, orig_w = image.shape[:2]
+    scale = min(effective_tile / max(1, orig_w), effective_tile / max(1, orig_h))
+    new_w = max(1, int(round(orig_w * scale)))
+    new_h = max(1, int(round(orig_h * scale)))
+    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    canvas = np.full((effective_tile, effective_tile, 3), 255, dtype=np.uint8)
+    canvas[:new_h, :new_w] = resized
+
+    g_hw_small, g_prt_small = backend.predict_tile_with_printed(canvas)
+    if g_prt_small is None:
+        return prob_u8, printed_u8
+
+    g_hw = cv2.resize(g_hw_small[:new_h, :new_w], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+    g_prt = cv2.resize(g_prt_small[:new_h, :new_w], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+
+    # Only damp ambiguous non-chromatic local false positives on large printed titles/headers/diagrams
+    global_printed_sure = (g_prt >= 0.72) & (g_hw <= 0.15)
+    damp_zone = global_printed_sure & (prob_u8 < 220) & (chroma_full <= 22.0)
+    if np.any(damp_zone):
+        prob_u8 = prob_u8.copy()
+        prob_u8[damp_zone] = np.round(prob_u8[damp_zone].astype(np.float32) * 0.35).astype(np.uint8)
+
+    if printed_u8 is not None:
+        g_prt_u8 = np.clip(np.round(g_prt * 255.0), 0, 255).astype(np.uint8)
+        lift = g_hw <= 0.15
+        if np.any(lift):
+            printed_u8 = printed_u8.copy()
+            printed_u8[lift] = np.maximum(printed_u8[lift], g_prt_u8[lift])
+
+    return prob_u8, printed_u8
+
+
 def segment_handwriting_detailed(
     image: np.ndarray,
     tile_size: int = 512,
@@ -579,6 +635,9 @@ def segment_handwriting_detailed(
     backend: SegmentationBackend | None = None,
     model_path: str | Path | None = None,
     device: DeviceType = "auto",
+    color_ctx: PageColorContext | None = None,
+    layout_prior: DocLayoutPrior | None = None,
+    enable_global_context: bool = True,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Run tiled segmentation and return ``(handwriting_prob_u8, printed_prob_u8 | None)``."""
     if image.dtype != np.uint8:
@@ -640,20 +699,63 @@ def segment_handwriting_detailed(
         cropped_prt = np.clip((printed_accum / denom)[:orig_h, :orig_w], 0.0, 1.0)
         printed_u8 = np.ascontiguousarray(np.round(cropped_prt * 255.0).astype(np.uint8), dtype=np.uint8)
 
-    # Full-page printed colored graphic & pastel panel protection:
-    # Prevents IS-Net from mistaking colored cartoon illustrations (milk cartons, juice boxes,
-    # icons) or pastel shaded graphic panels/banners for colored pen or highlighter marks, while
-    # allowing genuine crossing pen strokes (e.g. a red checkmark crossing a colored shape) through.
-    solid_ill, pastel_panel = detect_printed_graphic_zones(image)
+    ctx = (
+        color_ctx
+        if (color_ctx is not None and color_ctx.shape == (orig_h, orig_w))
+        else PageColorContext.from_bgr(image)
+    )
+
+    # Dual-scale global context prior on full-page multi-tile scans (same static tile size)
+    if (
+        enable_global_context
+        and isinstance(active_backend, OnnxSegmentationBackend)
+        and printed_u8 is not None
+        and max(orig_h, orig_w) > effective_tile
+    ):
+        prob_u8, printed_u8 = _apply_global_context_prior(
+            image=image,
+            backend=active_backend,
+            effective_tile=effective_tile,
+            prob_u8=prob_u8,
+            printed_u8=printed_u8,
+            chroma_full=ctx.chroma,
+        )
+
+    # Full-page printed graphic & pastel panel protection (plus optional semantic layout prior)
+    solid_ill, pastel_panel = detect_printed_graphic_zones(image, color_ctx=ctx)
+    if layout_prior is not None:
+        layout_masks = layout_prior.predict_masks(image)
+        if np.any(layout_masks.figure_mask):
+            solid_ill = cv2.bitwise_or(solid_ill, layout_masks.figure_mask)
+        if np.any(layout_masks.title_mask):
+            title_bool = layout_masks.title_mask > 127
+            prob_u8 = prob_u8.copy()
+            # Protect printed titles (even colored headings) while letting vivid pen crossings survive
+            prob_u8[title_bool & (prob_u8 < 225)] = np.round(
+                prob_u8[title_bool & (prob_u8 < 225)].astype(np.float32) * 0.35
+            ).astype(np.uint8)
+            if printed_u8 is not None:
+                printed_u8 = printed_u8.copy()
+                printed_u8[title_bool] = np.maximum(printed_u8[title_bool], 180)
+
     if np.any(solid_ill) or np.any(pastel_panel):
         prob_u8 = prob_u8.copy()
-        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
-        l_ch = lab[:, :, 0]
+        l_ch = ctx.l_ch
         scale = max(orig_w, orig_h) / 1000.0
         k_med = max(11, min(31, int(round(17 * scale)) | 1))
-        bg_lab = cv2.medianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2LAB), k_med).astype(np.float32)
+        lab_u8 = np.stack(
+            [
+                np.clip(ctx.l_ch, 0, 255).astype(np.uint8),
+                np.clip(ctx.a_ch + 128.0, 0, 255).astype(np.uint8),
+                np.clip(ctx.b_ch + 128.0, 0, 255).astype(np.uint8),
+            ],
+            axis=2,
+        )
+        bg_lab = cv2.medianBlur(lab_u8, k_med).astype(np.float32)
         local_l_drop = bg_lab[:, :, 0] - l_ch
-        local_ab_diff = np.hypot(lab[:, :, 1] - bg_lab[:, :, 1], lab[:, :, 2] - bg_lab[:, :, 2])
+        local_ab_diff = np.hypot(
+            (ctx.a_ch + 128.0) - bg_lab[:, :, 1], (ctx.b_ch + 128.0) - bg_lab[:, :, 2]
+        )
 
         if np.any(solid_ill):
             solid_bool = solid_ill > 127
@@ -693,9 +795,7 @@ def segment_handwriting_detailed(
 
     # Suppress collinear printed colored dotted dividers on the stitched full-page map
     if np.any(prob_u8 >= 90):
-        lab_full = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
-        chroma_full = np.hypot(lab_full[:, :, 1] - 128.0, lab_full[:, :, 2] - 128.0)
-        colored_prob = np.where(chroma_full > 14.0, prob_u8.astype(np.float32) / 255.0, 0.0)
+        colored_prob = np.where(ctx.chroma > 14.0, prob_u8.astype(np.float32) / 255.0, 0.0)
         cleaned_colored = _suppress_printed_dotted_dividers(colored_prob)
         removed_dots = (colored_prob >= 0.30) & (cleaned_colored == 0.0)
         if np.any(removed_dots):

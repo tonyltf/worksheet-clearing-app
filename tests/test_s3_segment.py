@@ -191,3 +191,40 @@ def test_printed_dotted_dividers_suppressed_and_crossing_pen_over_shape_detected
 
     # Bright red pen line crossing straight across the yellow prism must still be detected
     assert int(prob[330, 530]) >= 100, "Red pen line crossing colored prism should be detected"
+
+
+def test_optional_layout_prior_protects_grayscale_figure_and_preserves_crossing_pen() -> None:
+    import cv2
+
+    from app.pipeline.color_context import PageColorContext
+    from app.pipeline.layout_prior import DocLayoutPrior, LayoutMasks
+    from app.pipeline.s3_segment import HeuristicHandwritingBackend, segment_handwriting_detailed
+
+    class _StubLayoutPrior(DocLayoutPrior):
+        def predict_masks(self, image_bgr: np.ndarray) -> LayoutMasks:
+            h, w = image_bgr.shape[:2]
+            fig = np.zeros((h, w), dtype=np.uint8)
+            title = np.zeros((h, w), dtype=np.uint8)
+            fig[180:460, 180:460] = 255
+            return LayoutMasks(figure_mask=fig, title_mask=title)
+
+    img = np.full((640, 640, 3), 248, dtype=np.uint8)
+    # Grayscale shaded figure with internal hatching (no saturation) + red pen crossing from outside
+    cv2.rectangle(img, (200, 200), (440, 440), (165, 165, 165), -1)
+    cv2.line(img, (130, 380), (500, 240), (20, 20, 225), 4)
+
+    ctx = PageColorContext.from_bgr(img)
+    prob, _ = segment_handwriting_detailed(
+        img,
+        tile_size=512,
+        overlap=64,
+        threshold=0.45,
+        backend=HeuristicHandwritingBackend(),
+        color_ctx=ctx,
+        layout_prior=_StubLayoutPrior(),
+    )
+    assert prob.shape == (640, 640) and prob.dtype == np.uint8
+    # Unmarked interior of grayscale figure protected by semantic layout prior
+    assert int(prob[230, 230]) == 0
+    # Red pen crossing continuously from outside into the figure still detected
+    assert int(prob[310, 315]) >= 100

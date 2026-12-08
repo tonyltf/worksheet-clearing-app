@@ -28,7 +28,7 @@ from app.pipeline.s4_inpaint import (
     composite_keep_regions,
     extract_mask_regions,
     inpaint_worksheet,
-    refine_mask,
+    refine_mask_detailed,
 )
 from app.pipeline.s5_postprocess import export_pdf_bytes, export_png_bytes, postprocess_worksheet
 from app.schemas import DetectedRegion, JobRecord, OutputFormat, OutputMode, PageResult
@@ -60,7 +60,7 @@ def get_shared_pipeline(settings: Settings) -> WorksheetPipeline:
 
 
 def _encode_u16_png(label_map: np.ndarray) -> bytes:
-    ok, buf = cv2.imencode(".png", label_map.astype(np.uint16))
+    ok, buf = cv2.imencode(".png", label_map.astype(np.uint16), [cv2.IMWRITE_PNG_COMPRESSION, 1])
     if not ok:
         raise RuntimeError("Failed encoding 16-bit region label map")
     return buf.tobytes()
@@ -80,7 +80,11 @@ def _build_job_pdf(job_id: str, total_pages: int, storage: JobStorage) -> str | 
     if not cleaned_pages_bgr:
         return None
     pdf_name = "cleaned_worksheet.pdf"
-    storage.save_output_bytes(job_id, pdf_name, export_pdf_bytes(cleaned_pages_bgr))
+    storage.save_output_bytes(
+        job_id,
+        pdf_name,
+        export_pdf_bytes(cleaned_pages_bgr, auto_orient=True),
+    )
     return pdf_name
 
 
@@ -134,7 +138,10 @@ def process_single_page(
     labels_name = f"page_{page_index}_region_labels.png"
     full_inpainted_name = f"page_{page_index}_full_inpainted.png"
 
-    region_dicts, label_map = extract_mask_regions(page_result.dilated_mask)
+    region_dicts, label_map = extract_mask_regions(
+        page_result.dilated_mask,
+        barrier_mask=page_result.box_borders,
+    )
     regions = [DetectedRegion.model_validate(item) for item in region_dicts]
 
     effective_mask = page_result.dilated_mask
@@ -151,6 +158,7 @@ def process_single_page(
             label_map,
             regions,
             printed_mask=page_result.printed_mask,
+            color_ctx=page_result.color_ctx,
         )
         auto_keep_ids = set(profile_store.predict_auto_keep(descriptors))
         if auto_keep_ids:
@@ -174,15 +182,22 @@ def process_single_page(
                 margin_mm=record.margin_mm,
             )
 
+    # User-facing artifacts keep balanced compression=3; internal Stage 2-4 caches use fast compression=1
     storage.save_output_bytes(job_id, orig_name, export_png_bytes(page_result.dewarped_bgr))
     storage.save_output_bytes(job_id, mask_name, export_png_bytes(effective_mask))
     storage.save_output_bytes(job_id, clean_name, export_png_bytes(cleaned_bgr))
-    storage.save_output_bytes(job_id, norm_name, export_png_bytes(page_result.normalized_bgr))
-    storage.save_output_bytes(job_id, prob_name, export_png_bytes(page_result.prob_mask))
+    storage.save_output_bytes(
+        job_id, norm_name, export_png_bytes(page_result.normalized_bgr, compression=1)
+    )
+    storage.save_output_bytes(job_id, prob_name, export_png_bytes(page_result.prob_mask, compression=1))
     storage.save_output_bytes(job_id, labels_name, _encode_u16_png(label_map))
-    storage.save_output_bytes(job_id, full_inpainted_name, export_png_bytes(page_result.inpainted_bgr))
+    storage.save_output_bytes(
+        job_id, full_inpainted_name, export_png_bytes(page_result.inpainted_bgr, compression=1)
+    )
     if page_result.printed_mask is not None:
-        storage.save_output_bytes(job_id, printed_name, export_png_bytes(page_result.printed_mask))
+        storage.save_output_bytes(
+            job_id, printed_name, export_png_bytes(page_result.printed_mask, compression=1)
+        )
 
     h, w = page_result.dewarped_bgr.shape[:2]
     return PageResult(
@@ -260,14 +275,18 @@ def reprocess_single_page(
             region_dicts, label_map = extract_mask_regions(full_dilated_mask, keep_ids=keep_ids_for_page)
             regions = [DetectedRegion.model_validate(item) for item in region_dicts]
     else:
-        full_dilated_mask = refine_mask(
+        full_dilated_mask, box_borders = refine_mask_detailed(
             prob_mask,
             threshold=record.sensitivity,
             dilation_iterations=settings.dilation_iterations,
             image_bgr=norm_bgr,
             printed_mask=printed_mask,
         )
-        region_dicts, label_map = extract_mask_regions(full_dilated_mask, keep_ids=keep_ids_for_page)
+        region_dicts, label_map = extract_mask_regions(
+            full_dilated_mask,
+            keep_ids=keep_ids_for_page,
+            barrier_mask=box_borders,
+        )
         regions = [DetectedRegion.model_validate(item) for item in region_dicts]
         storage.save_output_bytes(
             job_id, f"page_{page_index}_region_labels.png", _encode_u16_png(label_map)
@@ -318,7 +337,9 @@ def reprocess_single_page(
             backend=pipeline.inpaint_backend,
             mask_is_binary=True,
         )
-        storage.save_output_bytes(job_id, full_inpainted_name, export_png_bytes(full_inpainted_bgr))
+        storage.save_output_bytes(
+            job_id, full_inpainted_name, export_png_bytes(full_inpainted_bgr, compression=1)
+        )
         inpainted = composite_keep_regions(norm_bgr, full_inpainted_bgr, label_map, keep_ids_for_page)
 
     cleaned = postprocess_worksheet(
@@ -1048,6 +1069,12 @@ def run_redis_worker_loop(
     cfg = settings or get_settings()
     client = redis.Redis.from_url(cfg.redis_url, decode_responses=True)
     pipeline = get_shared_pipeline(cfg)
+
+    if cfg.prewarm_models:
+        try:
+            pipeline.warmup()
+        except Exception as exc:  # pragma: no cover - defensive GPU warmup guard
+            logger.warning("Model prewarm failed (continuing lazily): %s", exc)
 
     running = True
 

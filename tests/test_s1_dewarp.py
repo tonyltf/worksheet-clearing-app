@@ -93,3 +93,54 @@ def test_render_pdf_pages_rasterizes_multipage_pdf_at_300dpi(
         assert page.ndim == 3 and page.shape[2] == 3
         # 300 DPI A4 rasterization must not downscale below 300 DPI (~2480x3508)
         assert page.shape[1] >= 2400 and page.shape[0] >= 3400
+
+
+def test_deskew_straightens_tilted_scanner_page() -> None:
+    import cv2
+
+    from app.pipeline.s1_dewarp import deskew_document, estimate_skew_angle
+
+    # Synthetic flatbed scan with printed text rows & answer lines (no desk border), skewed 2.5 deg CW
+    h, w = 1100, 900
+    straight = np.full((h, w, 3), 250, dtype=np.uint8)
+    for row_y in range(140, 960, 85):
+        cv2.putText(
+            straight,
+            f"Question {row_y // 85}: Calculate the sum and write below.",
+            (80, row_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.75,
+            (25, 25, 25),
+            2,
+            lineType=cv2.LINE_AA,
+        )
+        cv2.line(straight, (80, row_y + 24), (820, row_y + 24), (40, 40, 40), 2)
+
+    # Rotate clockwise by 2.5 degrees (OpenCV negative angle = CW)
+    mat_cw = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), -2.5, 1.0)
+    skewed = cv2.warpAffine(
+        straight,
+        mat_cw,
+        (w, h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(250, 250, 250),
+    )
+
+    est_before = estimate_skew_angle(skewed)
+    assert abs(est_before - 2.5) <= 0.45, f"Expected ~+2.5 deg skew, got {est_before}"
+
+    deskewed, applied = deskew_document(skewed)
+    assert deskewed.shape == skewed.shape
+    assert deskewed.dtype == np.uint8
+    assert abs(applied - 2.5) <= 0.45
+
+    residual = estimate_skew_angle(deskewed)
+    assert abs(residual) <= 0.35, f"Residual skew after deskew too high: {residual}"
+    # Corners must be filled with bright paper color, not black triangles
+    assert float(deskewed[:15, :15].mean()) > 230.0
+
+    # End-to-end dewarp_document should automatically straighten the skewed scan too
+    rectified, was_dewarped = dewarp_document(skewed, enabled=True, enable_deskew=True)
+    assert was_dewarped is True
+    assert abs(estimate_skew_angle(rectified)) <= 0.35

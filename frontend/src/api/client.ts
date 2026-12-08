@@ -1,5 +1,6 @@
-export type OutputMode = 'color_clean' | 'bw_print';
+export type OutputMode = 'color_clean' | 'grayscale_clean' | 'bw_print';
 export type OutputFormat = 'png' | 'pdf';
+export type PdfQuality = 'lossless' | 'compact';
 export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
 export type RegionAction = 'erase' | 'keep';
 
@@ -89,6 +90,8 @@ export interface HealthResponse {
   status: string;
   device: string;
   configured_device?: string;
+  segment_device?: string;
+  lama_device?: string;
   active_provider?: string;
   available_providers?: string[];
   queue_mode: string;
@@ -283,11 +286,13 @@ export async function exportCanvasToA4(
   canvasBlob: Blob,
   format: OutputFormat,
   marginMm = 0,
+  pdfQuality: PdfQuality = 'lossless',
 ): Promise<Blob> {
   const form = new FormData();
   form.append('file', canvasBlob, 'touchup.png');
   form.append('output_format', format);
   form.append('margin_mm', String(marginMm));
+  form.append('pdf_quality', pdfQuality);
 
   const res = await fetch('/api/v1/export/a4', {
     method: 'POST',

@@ -8,8 +8,10 @@ with strict contrastive margins so real handwriting is never accidentally kept.
 
 from __future__ import annotations
 
+import io
 import json
 import math
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,6 +19,7 @@ import cv2
 import numpy as np
 
 from app.db import connect_db, ensure_database
+from app.pipeline.color_context import PageColorContext
 from app.schemas import DetectedRegion
 
 # Feature weights emphasizing ink color, IS-Net printed vs. handwriting probability,
@@ -51,6 +54,7 @@ def extract_region_features(
     label_map: np.ndarray,
     regions: list[DetectedRegion] | list[dict[str, object]],
     printed_mask: np.ndarray | None = None,
+    color_ctx: PageColorContext | None = None,
 ) -> dict[int, dict[str, object]]:
     """Extract normalized visual & spatial descriptors for every region in ``regions``.
 
@@ -61,11 +65,15 @@ def extract_region_features(
     if not regions or h == 0 or w == 0:
         return {}
 
-    lab = cv2.cvtColor(norm_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    l_ch = lab[:, :, 0]
-    a_ch = lab[:, :, 1] - 128.0
-    b_ch = lab[:, :, 2] - 128.0
-    chroma = np.hypot(a_ch, b_ch)
+    ctx = (
+        color_ctx
+        if (color_ctx is not None and color_ctx.shape == (h, w))
+        else PageColorContext.from_bgr(norm_bgr)
+    )
+    l_ch = ctx.l_ch
+    a_ch = ctx.a_ch
+    b_ch = ctx.b_ch
+    chroma = ctx.chroma
 
     scale = max(w, h) / 1000.0
     scale_sq = max(1e-4, scale * scale)
@@ -395,3 +403,95 @@ class FeedbackProfileStore:
             keep_samples=data["keep_samples"],
             erase_samples=data["erase_samples"],
         )
+
+
+def export_reviewed_dataset_zip(
+    storage_dir: Path,
+    db_path: Path | None = None,
+    reviewed_only: bool = False,
+) -> tuple[bytes, int]:
+    """Export completed worksheet pages as a ZIP dataset for active-learning IS-Net fine-tuning.
+
+    Each exported sample includes:
+      - ``images/<job8>_p<n>_input.png`` (normalized or original dewarped page)
+      - ``masks/<job8>_p<n>_mask.png`` (final human-reviewed binary handwriting mask)
+      - ``cleaned/<job8>_p<n>_clean.png`` (final cleaned page including any manual touch-ups)
+      - ``manifest.json`` (job metadata, sensitivity, mode, and keep/erase region decisions)
+    """
+    resolved_db = ensure_database(
+        db_path or (storage_dir / "clearsheet.db"),
+        storage_dir=storage_dir,
+    )
+    with connect_db(resolved_db, storage_dir=storage_dir) as conn:
+        rows = conn.execute(
+            """
+            SELECT job_id, title, mode, sensitivity, revision, payload_json
+            FROM jobs
+            WHERE status = 'completed'
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+
+    buf = io.BytesIO()
+    manifest: list[dict[str, object]] = []
+    sample_count = 0
+
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for row in rows:
+            job_id = str(row["job_id"])
+            revision = int(row["revision"])
+            if reviewed_only and revision <= 1:
+                continue
+            out_dir = storage_dir / job_id / "outputs"
+            if not out_dir.is_dir():
+                continue
+            payload = json.loads(str(row["payload_json"]))
+            results = payload.get("results") or []
+            for page_info in results:
+                page_no = int(page_info.get("page", 1))
+                input_path = out_dir / f"page_{page_no}_norm.png"
+                if not input_path.is_file():
+                    input_path = out_dir / f"page_{page_no}_orig.png"
+                mask_path = out_dir / f"page_{page_no}_mask.png"
+                clean_path = out_dir / f"page_{page_no}_clean.png"
+                if not (input_path.is_file() and mask_path.is_file()):
+                    continue
+
+                stem = f"{job_id[:8]}_p{page_no}"
+                img_arc = f"images/{stem}_input.png"
+                msk_arc = f"masks/{stem}_mask.png"
+                zf.write(input_path, arcname=img_arc)
+                zf.write(mask_path, arcname=msk_arc)
+
+                entry: dict[str, object] = {
+                    "job_id": job_id,
+                    "title": str(row["title"]),
+                    "page": page_no,
+                    "revision": revision,
+                    "mode": str(row["mode"]),
+                    "sensitivity": float(row["sensitivity"]),
+                    "input_file": img_arc,
+                    "mask_file": msk_arc,
+                    "keep_regions": payload.get("keep_regions", {}).get(str(page_no), []),
+                }
+                if clean_path.is_file():
+                    clean_arc = f"cleaned/{stem}_clean.png"
+                    zf.write(clean_path, arcname=clean_arc)
+                    entry["clean_file"] = clean_arc
+                manifest.append(entry)
+                sample_count += 1
+
+        zf.writestr(
+            "manifest.json",
+            json.dumps(
+                {
+                    "exported_at": datetime.now(UTC).isoformat(),
+                    "sample_count": sample_count,
+                    "reviewed_only": reviewed_only,
+                    "samples": manifest,
+                },
+                indent=2,
+            ),
+        )
+
+    return buf.getvalue(), sample_count

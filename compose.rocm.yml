@@ -60,6 +60,7 @@ services:
       DEVICE: ${DEVICE:-rocm}
       SEGMENT_DEVICE: ${SEGMENT_DEVICE:-}
       LAMA_DEVICE: ${LAMA_DEVICE:-}
+      PREWARM_MODELS: ${PREWARM_MODELS:-true}
       MIGRAPHX_CACHE_DIR: /data/storage/.migraphx_cache
       MIOPEN_CUSTOM_CACHE_DIR: /data/storage/.miopen_cache
       MIOPEN_USER_DB_PATH: /data/storage/.miopen_cache

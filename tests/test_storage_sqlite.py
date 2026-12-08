@@ -189,3 +189,69 @@ def test_sqlite_concurrent_writes_are_thread_safe(tmp_path: Path) -> None:
     fb_stats = feedback.stats()
     assert fb_stats["keep_count"] == 24
     assert fb_stats["erase_count"] == 24
+
+
+def test_cache_ttl_pruning_and_active_learning_dataset_export(tmp_path: Path) -> None:
+    import io
+    import os
+    import time
+    import zipfile
+
+    from app.pipeline.feedback import export_reviewed_dataset_zip
+    from app.schemas import PageResult
+
+    settings = Settings(storage_dir=tmp_path / "storage", queue_mode="inline")
+    storage = JobStorage(settings)
+
+    rec = _make_record("reviewed-job-01", title="Workbook P1.png", status="completed")
+    rec.revision = 2
+    rec.results = [
+        PageResult(
+            page=1,
+            original_url="/api/v1/jobs/reviewed-job-01/files/page_1_orig.png",
+            mask_url="/api/v1/jobs/reviewed-job-01/files/page_1_mask.png",
+            cleaned_url="/api/v1/jobs/reviewed-job-01/files/page_1_clean.png",
+            image_width=100,
+            image_height=100,
+        )
+    ]
+    storage.save_job(rec)
+
+    for fname in (
+        "page_1_orig.png",
+        "page_1_mask.png",
+        "page_1_clean.png",
+        "page_1_norm.png",
+        "page_1_prob.png",
+        "page_1_full_inpainted.png",
+    ):
+        storage.save_output_bytes("reviewed-job-01", fname, b"\x89PNG\r\n\x1a\nfake")
+
+    # Export active-learning ZIP before pruning
+    zip_bytes, count = export_reviewed_dataset_zip(
+        storage_dir=settings.storage_dir,
+        db_path=settings.resolve_database_path(),
+        reviewed_only=True,
+    )
+    assert count == 1
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        names = set(zf.namelist())
+        assert "manifest.json" in names
+        assert "images/reviewed_p1_input.png" in names
+        assert "masks/reviewed_p1_mask.png" in names
+        assert "cleaned/reviewed_p1_clean.png" in names
+
+    # Age intermediate caches by 20 days and prune with 14-day TTL
+    old_ts = time.time() - 20 * 86400
+    for fname in ("page_1_norm.png", "page_1_prob.png", "page_1_full_inpainted.png"):
+        p = storage.resolve_output_file("reviewed-job-01", fname)
+        assert p is not None
+        os.utime(p, (old_ts, old_ts))
+
+    stats = storage.prune_intermediate_caches(retention_days=14)
+    assert stats["jobs_pruned"] == 1
+    assert stats["files_removed"] == 3
+    # Heavy caches removed, user-facing artifacts preserved
+    assert storage.resolve_output_file("reviewed-job-01", "page_1_norm.png") is None
+    assert storage.resolve_output_file("reviewed-job-01", "page_1_clean.png") is not None
+    assert storage.resolve_output_file("reviewed-job-01", "page_1_orig.png") is not None

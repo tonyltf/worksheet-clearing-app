@@ -59,36 +59,68 @@ def normalize_illumination(
 
     bg_bgr = cv2.merge(bg_channels)
 
-    # Guard against large solid colored diagrams/banners (larger than median_k) being
-    # absorbed into the paper illumination estimate, which would bleach colored illustrations.
-    # Paper illumination varies smoothly and has consistent low/warm saturation, whereas
-    # solid colored diagrams exhibit localized elevated saturation in bg_bgr.
+    # Guard against large solid colored diagrams/banners AND compact interior grayscale shaded
+    # diagrams (e.g. shaded 3D geometry/charts) being absorbed into the paper illumination map.
     bg_hsv = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2HSV)
     paper_sat_baseline = float(np.percentile(bg_hsv[:, :, 1], 40))
-    diagram_mask = (bg_hsv[:, :, 1].astype(np.float32) > (paper_sat_baseline + 28.0)).astype(
-        np.uint8
-    ) * 255
+    color_diagram = bg_hsv[:, :, 1].astype(np.float32) > (paper_sat_baseline + 28.0)
+
+    bg_lab = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2LAB)
+    bg_l = bg_lab[:, :, 0].astype(np.float32)
+    paper_l_baseline = float(np.percentile(bg_l, 70))
+    dark_bg = (bg_l < (paper_l_baseline - 28.0)).astype(np.uint8)
+    gray_diagram = np.zeros_like(dark_bg, dtype=bool)
+    if np.any(dark_bg):
+        total_px = float(height * width)
+        n_c, lbl_c, stats_c, _ = cv2.connectedComponentsWithStats(dark_bg, connectivity=8)
+        for idx in range(1, n_c):
+            area = float(stats_c[idx, cv2.CC_STAT_AREA])
+            if not (0.004 * total_px <= area <= 0.25 * total_px):
+                continue
+            bx = int(stats_c[idx, cv2.CC_STAT_LEFT])
+            by = int(stats_c[idx, cv2.CC_STAT_TOP])
+            bw = int(stats_c[idx, cv2.CC_STAT_WIDTH])
+            bh = int(stats_c[idx, cv2.CC_STAT_HEIGHT])
+            # Exclude broad edge-to-edge cast shadows that span the page borders
+            touches_edges = (
+                int(bx <= 2) + int(by <= 2) + int(bx + bw >= width - 2) + int(by + bh >= height - 2)
+            )
+            if touches_edges >= 2:
+                continue
+            gray_diagram[lbl_c == idx] = True
+
+    diagram_mask = ((color_diagram | gray_diagram).astype(np.uint8)) * 255
+
+    small_w = max(32, width // 8)
+    small_h = max(32, height // 8)
+    small_bg = cv2.resize(bg_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
 
     if np.any(diagram_mask) and float(np.mean(diagram_mask > 0)) < 0.65:
-        # Interpolate surrounding paper illumination smoothly across colored diagram blocks
+        # Interpolate surrounding paper illumination smoothly across colored/shaded diagram blocks
         # on a downsampled illumination grid (illumination is strictly low-frequency).
-        small_w = max(32, width // 8)
-        small_h = max(32, height // 8)
-        small_bg = cv2.resize(bg_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
         small_mask = cv2.resize(diagram_mask, (small_w, small_h), interpolation=cv2.INTER_NEAREST)
         small_mask = cv2.dilate(
             small_mask,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
             iterations=2,
         )
-        inpainted_bg = cv2.inpaint(small_bg, small_mask, 5, cv2.INPAINT_TELEA)
-        inpainted_bg = cv2.GaussianBlur(inpainted_bg, (9, 9), 0)
-        bg_bgr = cv2.resize(inpainted_bg, (width, height), interpolation=cv2.INTER_LINEAR)
+        small_bg = cv2.inpaint(small_bg, small_mask, 5, cv2.INPAINT_TELEA)
+        small_bg = cv2.GaussianBlur(small_bg, (9, 9), 0)
+        bg_bgr = cv2.resize(small_bg, (width, height), interpolation=cv2.INTER_LINEAR)
+    else:
+        # Edge-preserving bilateral pass keeps sharper cast-shadow transitions cleaner
+        filtered_bg = cv2.bilateralFilter(small_bg, d=7, sigmaColor=24, sigmaSpace=12)
+        bg_bgr = cv2.resize(filtered_bg, (width, height), interpolation=cv2.INTER_LINEAR)
 
-    bg_safe = np.maximum(bg_bgr, 1).astype(np.uint8)
-    normalized_channels = [
-        cv2.divide(orig_ch, bg_ch, scale=255.0)
-        for orig_ch, bg_ch in zip(channels, cv2.split(bg_safe), strict=True)
-    ]
-    result = cv2.merge(normalized_channels)
-    return np.ascontiguousarray(result, dtype=np.uint8)
+    # Luminance-anchored normalization with bounded per-channel white-balance prevents
+    # deep-shadow JPEG/sensor chroma noise blowup while still removing warm/yellow paper tint.
+    bg_f = np.maximum(bg_bgr.astype(np.float32), 48.0)
+    bg_lum = np.maximum(
+        0.114 * bg_f[:, :, 0] + 0.587 * bg_f[:, :, 1] + 0.299 * bg_f[:, :, 2],
+        48.0,
+    )
+    wb_ratio = np.clip(bg_f / bg_lum[:, :, None], 0.78, 1.28)
+    effective_bg = np.maximum(bg_lum[:, :, None] * wb_ratio, 48.0)
+
+    normalized = np.clip(image.astype(np.float32) * (255.0 / effective_bg), 0.0, 255.0)
+    return np.ascontiguousarray(np.round(normalized).astype(np.uint8), dtype=np.uint8)

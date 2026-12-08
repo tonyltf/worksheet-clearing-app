@@ -558,3 +558,68 @@ def test_sse_events_startup_recovery_cancel_and_retry(tmp_path: Path) -> None:
         assert cancelled["status"] == "failed"
         assert cancelled["stage"] == "cancelled"
         assert "Cancelled" in (cancelled["error"] or "")
+
+
+def test_grayscale_mode_native_landscape_pdf_export_and_maintenance_endpoints(
+    tmp_path: Path,
+) -> None:
+    import io
+    import zipfile
+
+    import cv2
+
+    from app.pipeline.s1_dewarp import render_pdf_pages
+
+    # Landscape scan (1400 x 1000) with shaded gray block and red pen stroke
+    landscape = np.full((1000, 1400, 3), 246, dtype=np.uint8)
+    cv2.rectangle(landscape, (120, 200), (420, 500), (150, 150, 150), -1)
+    cv2.line(landscape, (700, 300), (1050, 420), (20, 20, 225), 5)
+    png_bytes = export_png_bytes(landscape)
+
+    settings = Settings(
+        storage_dir=tmp_path / "storage",
+        models_dir=tmp_path / "models",
+        queue_mode="inline",
+        inpaint_backend="opencv",
+    )
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/jobs",
+            files=[("files[]", ("landscape.png", png_bytes, "image/png"))],
+            data={
+                "mode": "grayscale_clean",
+                "sensitivity": "0.45",
+                "auto_dewarp": "false",
+                "output_format": "pdf",
+            },
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        final = _wait_for_completion(client, job_id)
+        assert final["status"] == "completed"
+        assert final["mode"] == "grayscale_clean"
+
+        # Export PDF with fit_a4=true and compact quality -> stays landscape A4, never portrait-crushed
+        pdf_resp = client.get(
+            f"/api/v1/jobs/{job_id}/result?format=pdf&fit_a4=true&margin_mm=5&quality=compact"
+        )
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.headers["content-type"] == "application/pdf"
+        rendered = render_pdf_pages(pdf_resp.content, dpi=300.0)
+        assert len(rendered) == 1
+        assert rendered[0].shape[1] > rendered[0].shape[0]
+
+        # Active-learning dataset export ZIP
+        ds_resp = client.get("/api/v1/feedback/export")
+        assert ds_resp.status_code == 200
+        assert ds_resp.headers["content-type"] == "application/zip"
+        assert int(ds_resp.headers["x-sample-count"]) == 1
+        with zipfile.ZipFile(io.BytesIO(ds_resp.content), "r") as zf:
+            assert "manifest.json" in zf.namelist()
+
+        # Storage cache prune endpoint
+        prune_resp = client.post("/api/v1/storage/prune-cache?retention_days=30")
+        assert prune_resp.status_code == 200
+        assert prune_resp.json()["files_removed"] == 0

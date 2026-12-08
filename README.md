@@ -8,13 +8,13 @@ Self-hosted web service and REST API for restoring photographed or scanned schoo
 ## Key Features
 
 - **Deterministic 5-Stage CV/ML Pipeline (`app/pipeline/`):**
-  1. **Dewarp (`s1_dewarp.py`):** EXIF auto-orientation, multi-page PDF rasterization at full **300 DPI** (`pypdfium2`), Canny + 4-point contour detection, native-resolution perspective rectification.
-  2. **Illumination Normalization (`s2_illumination.py`):** Per-channel `7×7` dilation + large-kernel median illumination removal while protecting solid colored diagrams/illustrations (no pre-segmentation binary thresholding).
-  3. **Tiled Semantic Handwriting Segmentation (`s3_segment.py`):** Native-resolution overlapping tiled inference (`512×512` or `1024×1024`, `64 px` Hann-blended overlap; static `1024×1024` on MIGraphX) using 4-class **IS-Net ONNX** (`guoguo27/handwriting-segmenter`, Apache-2.0), calibrated chromatic pen detection, **printed colored illustration, pastel banner & dotted-divider protection** (preserves cartoons, diagrams, pastel equation banners, and colored dividers while keeping crossing pen strokes).
-  4. **Rule-, Box-, Circled-Number & Operator-Protected Mask Refinement + Hybrid LaMa Inpainting (`s4_inpaint.py`):** Skew-tolerant (`±2°`) printed-rule & 4-wall rectangular fill-in-the-blank answer-box (`[ ]`) wall separation, printed circled question number (`①–⑳`) and math operator (`+`, `-`, `=`, `×`, `÷`, `→`) guards, crisp-black printed-text protection, tight hysteresis + halo completion, clean non-overlapping section extraction, local paper fill for isolated blank-paper strokes, and native-resolution **LaMa ONNX** (`Carve/LaMa-ONNX`) reconstruction for strokes crossing printed lines/text.
-  5. **Print Post-Processing & A4 Export (`s5_postprocess.py`):** `color_clean` (snaps `L > 240` paper to `#FFFFFF` while preserving colors), `bw_print`, 300 DPI A4 canvas packing (`2480×3508` px with configurable extra border — defaults to `0 mm` Full A4 so already-A4 scans don't shrink, with `5 / 10 / 15 mm` presets for cropped camera captures), lossless PNG, and multi-page A4 PDF (`img2pdf`).
-- **Persistent SQLite Metadata & Filesystem Artifacts:** Job records and learned feedback samples are stored atomically in a WAL-mode SQLite database (`storage/clearsheet.db`), while full-resolution PNG/PDF artifacts live under `storage/<job_id>/` (survives browser refreshes and server restarts; active jobs also sync with `?job=<id>` in the URL, and any legacy `job.json` / `feedback_profile.json` files auto-migrate on first boot).
-- **Instant Keep/Erase Compositing & Fast Re-Tuning:** Toggling detected sections between **ERASE** and **KEEP** or switching **Color Clean / B&W Print** composites directly against cached Stage 4 outputs in **< 0.2 s** (zero LaMa re-inference, lazy multi-page PDF rebuild). Adjusting **Sensitivity** (`0.10–0.90`) re-runs only Stages 4 & 5 on **This Page** or **All Pages**.
+  1. **Dewarp & Scanner Deskew (`s1_dewarp.py`):** EXIF auto-orientation, multi-page PDF rasterization at full **300 DPI** (`pypdfium2`), Canny + 4-point homography rectification, **automatic fine scanner deskew (`±0.25°–6°`)** via horizontal Hough consensus + projection-profile sharpness (straightens skewed flatbed scans without outer desk borders), and an optional **UVDoc ONNX** curved-page unwarp plugin (`models/uvdoc.onnx`).
+  2. **Illumination Normalization (`s2_illumination.py`):** Per-channel `7×7` dilation + large-kernel median & bilateral illumination removal with bounded luminance-anchored white balance, protecting **both** saturated colored diagrams **and** compact interior grayscale shaded diagrams (no pre-segmentation binary thresholding).
+  3. **Tiled Semantic Handwriting Segmentation (`s3_segment.py`, `layout_prior.py`):** Native-resolution overlapping tiled inference (`512×512` or `1024×1024`, `64 px` Hann-blended overlap; static `1024×1024` on MIGraphX) using 4-class **IS-Net ONNX** (`guoguo27/handwriting-segmenter`, Apache-2.0) + **dual-scale global context prior**, optional **DocLayout-YOLO ONNX** (`models/layout_doc.onnx`) figure/title prior, calibrated chromatic pen detection, and **colored illustration, pastel banner & dotted-divider protection** (while preserving crossing pen strokes).
+  4. **Rule-, Box-, Circled-Number & Operator-Protected Mask Refinement + Hybrid LaMa Inpainting (`s4_inpaint.py`):** Skew-tolerant (`±2°`) printed-rule & 4-wall rectangular fill-in-the-blank answer-box (`[ ]`) wall separation, **box-barrier-aware clickable region isolation**, printed circled question number (`①–⑳`) and math operator (`+`, `-`, `=`, `×`, `÷`, `→`) guards, crisp-black printed-text protection, tight hysteresis + halo completion, local ring-median fill for isolated strokes on white paper **and** uniform flat pastel banners, and native-resolution **LaMa ONNX** (`Carve/LaMa-ONNX`) reconstruction for strokes crossing printed lines/text.
+  5. **Print Post-Processing & Native Auto-Oriented A4 Export (`s5_postprocess.py`):** Smooth **soft-knee** paper whitening (`color_clean`, zero contour banding + subtle dark-ink sharpening), **`grayscale_clean`** (crisp white paper + smooth grayscale shading for 3D geometry/diagrams on monochrome printers), `bw_print`, auto-oriented portrait/landscape 300 DPI A4 canvas packing (`2480×3508` / `3508×2480` px), and **native-resolution auto-oriented A4 PDF export** (`Lossless` or ~10× smaller `Compact Print` quality, zero destructive resampling).
+- **Persistent SQLite Metadata, Active-Learning Export & Bounded Cache TTL:** Job records and learned feedback samples are stored atomically in a WAL-mode SQLite database (`storage/clearsheet.db`), while PNG/PDF artifacts live under `storage/<job_id>/` (automatic 14-day TTL cleanup of heavy intermediate Stage 2–4 caches keeps disk usage bounded, and `/api/v1/feedback/export` + `scripts/export_training_data.py` export reviewed masks/inputs for IS-Net fine-tuning).
+- **Instant Keep/Erase Compositing & Fast Re-Tuning:** Toggling detected sections between **ERASE** and **KEEP** or switching **Color Clean / Grayscale / B&W Print** composites directly against cached Stage 4 outputs in **< 0.2 s** (zero LaMa re-inference, lazy multi-page PDF rebuild). Adjusting **Sensitivity** (`0.10–0.90`) re-runs only Stages 4 & 5 on **This Page** or **All Pages**.
 - **Interactive Per-Section Erase / Keep Selector & Cross-Page Pattern Propagation:** Click any tightly grouped region box, its `#ID ERASE/KEEP` headline badge, or any row in the synchronized side list (with an optional **Show exact mask** pixel overlay) to toggle between **ERASE** and **KEEP**. On multi-page workbooks, click **Apply Pattern to All Pages** to learn from the current page's KEEP/ERASE selections and instantly auto-keep matching printed elements across all remaining pages via cached compositing.
 - **Persistent Learned Keep/Erase Profile (`storage/clearsheet.db`):** Selective KEEP/ERASE clicks automatically teach a lightweight visual + spatial matcher (CIELAB ink color, chroma, stroke thickness, fill density, IS-Net probabilities, and margin corner position) that auto-protects matching recurring printed elements (`AUTO` badge) on future uploads — controllable via the upload **Learned Profile** toggle and **Reset** button.
 - **4-Tool Manual Touch-Up & Draw Studio:** HTML5 Canvas tools (`White Eraser`, `Restore Original`, `Draw Pen` with ink colors, and `Add Text`) with true-to-scale circular brush cursor preview, `[` / `]` resize shortcuts, and Undo/Redo/Reset; edits persist across page switches and are included in multi-page A4 PDF exports.
@@ -96,6 +96,11 @@ Configure via environment variables or a `.env` file in the repo root (loaded au
 | `SEGMENT_DEVICE` | *(inherits `DEVICE`)* | Optional per-stage device override for Stage 3 IS-Net ONNX (e.g. `SEGMENT_DEVICE=cpu` if MIGraphX has IS-Net parity issues while keeping LaMa on GPU) |
 | `LAMA_DEVICE` | *(inherits `DEVICE`)* | Optional per-stage device override for Stage 4 LaMa ONNX (e.g. `LAMA_DEVICE=cpu` if a GPU EP has `DFT`/inpainting artifacts while keeping Stage 3 IS-Net on GPU) |
 | `INPAINT_BACKEND` | `auto` | `auto` (uses LaMa ONNX if present), `onnx`, `simple_lama`, or `opencv` (fast ~1–2 s CPU fallback with line bridging) |
+| `ENABLE_DESKEW` | `true` | Automatic Stage 1b fine scanner deskew (`±0.25°–6°`) for tilted flatbed scans & cropped photos |
+| `ENABLE_CURVED_UNWARP` | `false` | Opt-in curved open-workbook unwarping when optional `models/uvdoc.onnx` is present |
+| `ENABLE_GLOBAL_CONTEXT_PRIOR` | `true` | Dual-scale static-shape full-page IS-Net overview pass on multi-tile scans to reduce large-header/diagram false positives |
+| `PREWARM_MODELS` | `false` (`true` on ROCm worker) | Pre-load and warm ONNX sessions on worker startup so the first uploaded worksheet skips GPU `.mxr` load latency |
+| `CACHE_RETENTION_DAYS` | `14` | Days to retain heavy Stage 2–4 intermediate cache PNGs before pruning on startup (`0` = keep forever; preserves final PNGs/PDFs) |
 | `QUEUE_MODE` | `inline` | `inline` (single-process multi-page thread pool) or `redis` (horizontal page-level fan-out/fan-in across workers) |
 | `PAGE_CONCURRENCY` | `2` | Pages processed concurrently inside `uvicorn` when `QUEUE_MODE=inline` (shares 1 ONNX model copy in RAM) |
 | `ORT_INTRA_OP_NUM_THREADS` | `0` | ONNX Runtime CPU threads per session (`0` = auto-balanced across `PAGE_CONCURRENCY` in inline mode) |
@@ -141,7 +146,7 @@ podman compose -f docker-compose.yml -f compose.rocm.yml logs -f worker
 ```
 
 **Important ROCm / Podman notes:**
-- **First-run MIGraphX & MIOpen warmup (30–120 s):** On the very first job, `MIGraphXExecutionProvider` compiles IS-Net and LaMa ONNX graphs in FP32 (`migraphx_fp16_enable=0`) into isolated per-model subdirectories under `/data/storage/.migraphx_cache/<model_stem>` and caches MIOpen kernels under `/data/storage/.miopen_cache` (with `MIOPEN_FIND_MODE=FAST`). Subsequent pages and container restarts load the cached graphs immediately.
+- **First-run MIGraphX & MIOpen warmup (30–120 s):** On the very first boot/job, `MIGraphXExecutionProvider` compiles IS-Net and LaMa ONNX graphs in FP32 (`migraphx_fp16_enable=0`) into isolated per-model subdirectories under `/data/storage/.migraphx_cache/<model_stem>` and caches MIOpen kernels under `/data/storage/.miopen_cache` (with `MIOPEN_FIND_MODE=FAST`). `compose.rocm.yml` sets `PREWARM_MODELS=true` on `worker` so cached `.mxr` graphs load into VRAM at startup before your first upload arrives.
 - **Verifying GPU numerical parity:** If you ever see visual smearing on a particular AMD GPU architecture, run the parity check via a one-off container (avoids rootless `crun` `oom_score_adj` permission errors on `podman exec`):
   ```bash
   podman compose -f docker-compose.yml -f compose.rocm.yml run --rm --no-deps worker python scripts/verify_ort_parity.py
@@ -199,11 +204,13 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 
 | Method & Endpoint | Description |
 | --- | --- |
-| `GET /health` | Service status, active resolved `device` / `active_provider` / `available_providers`, and loaded ONNX model flags |
+| `GET /health` | Service status, active resolved `device` / `segment_device` / `lama_device` / `active_provider` / `available_providers`, and loaded ONNX model flags |
 | `GET /api/v1/feedback` | Inspect learned Keep/Erase sample counts stored in `storage/clearsheet.db` (`feedback_samples`) |
 | `DELETE /api/v1/feedback` | Reset and clear all learned Keep/Erase preferences |
+| `GET /api/v1/feedback/export` | Export completed/reviewed worksheet inputs, final masks, and cleaned outputs as a ZIP training dataset (`?reviewed_only=true`) for IS-Net fine-tuning |
+| `POST /api/v1/storage/prune-cache` | Prune stale Stage 2–4 intermediate cache PNGs older than `?retention_days=14` while preserving final cleaned PNGs & PDFs |
 | `GET /api/v1/jobs` | List saved worksheet records from SQLite (`storage/clearsheet.db`), newest first, with optional `?limit=50&status=...&q=...` filters |
-| `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`, optional `use_learned_profile=true`). Returns `202 Accepted` |
+| `POST /api/v1/jobs` | Upload images (`jpg/png/webp/heic`) and/or multi-page `.pdf` via `multipart/form-data` (`files[]` or `files`, `mode=color_clean\|grayscale_clean\|bw_print`, optional `use_learned_profile=true`). Returns `202 Accepted` |
 | `GET /api/v1/jobs/{job_id}` | Fetch current status, progress (`0–100`), active stage, `revision`, artifact URLs, and per-page detected `regions` |
 | `GET /api/v1/jobs/{job_id}/events` | Stream live `JobStatusResponse` updates over Server-Sent Events (`text/event-stream`) until completion or failure |
 | `POST /api/v1/jobs/{job_id}/cancel` | Cancel a queued or in-progress job so remaining page tasks are skipped immediately |
@@ -213,15 +220,15 @@ INPAINT_BACKEND=opencv PAGE_CONCURRENCY=4 .venv/bin/uvicorn app.main:app --host 
 | `POST /api/v1/jobs/{job_id}/pages/{page}/propagate-keep` | Learn KEEP/ERASE signatures from one page and instantly auto-keep matching printed elements across all remaining pages via cached compositing |
 | `POST /api/v1/jobs/{job_id}/pages/{page}/touchup` | Save manual HTML5 Canvas edits for a page so multi-page PDF exports include them |
 | `GET /api/v1/jobs/{job_id}/files/{filename}` | Download an individual PNG or PDF artifact |
-| `GET /api/v1/jobs/{job_id}/result` | Download final cleaned page PNG or multi-page A4 PDF (`?format=png|pdf&page=1&fit_a4=true&margin_mm=0`) |
-| `POST /api/v1/export/a4` | Pack any uploaded PNG canvas onto a 300 DPI A4 (`2480×3508` px) PNG or PDF with configurable `margin_mm` (default `0.0`) |
+| `GET /api/v1/jobs/{job_id}/result` | Download final cleaned page PNG or native-resolution auto-oriented multi-page A4 PDF (`?format=png\|pdf&page=1&fit_a4=true&margin_mm=0&quality=lossless\|compact`) |
+| `POST /api/v1/export/a4` | Pack any uploaded PNG canvas onto an auto-oriented 300 DPI A4 PNG or native-resolution PDF (`margin_mm` default `0.0`, `pdf_quality=lossless\|compact`) |
 
 ---
 
 ## Testing & Linting
 
 ```bash
-# Run all 50 unit & integration tests (Stages 1–5, box/circled/operator guards, SQLite metadata & migration, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, favicon, history, PDF, Redis worker)
+# Run all 58 unit & integration tests (Stages 1–5, fine scanner deskew, grayscale diagram protection, layout prior, box/circled/operator guards, barrier-aware regions, pastel banner fill, grayscale_clean, landscape A4 & compact PDF, SQLite metadata/cache TTL/dataset export, feedback learning, runtime providers, SSE, recovery, cancel/retry, IS-Net ONNX, LaMa ONNX, API, PDF, Redis worker)
 .venv/bin/pytest -v
 
 # Lint Python code

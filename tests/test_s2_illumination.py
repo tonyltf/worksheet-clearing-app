@@ -51,3 +51,20 @@ def test_illumination_preserves_colored_diagrams(
     # Colored diagram block must remain genuinely saturated (not thresholded to B&W)
     mean_saturation = float(crop_hsv[:, :, 1].mean())
     assert mean_saturation > 80.0
+
+
+def test_illumination_preserves_grayscale_shaded_diagram() -> None:
+    h, w = 800, 700
+    img = np.full((h, w, 3), 245, dtype=np.uint8)
+    # Compact interior gray-shaded 3D geometry block (L ~ 155, zero chroma)
+    cv2.rectangle(img, (220, 260), (440, 480), (155, 155, 155), -1)
+    cv2.rectangle(img, (220, 260), (440, 480), (40, 40, 40), 2)
+
+    normalized = normalize_illumination(img)
+    assert normalized.shape == img.shape
+    assert normalized.dtype == np.uint8
+
+    # Interior gray-shaded diagram must NOT be bleached toward pure white paper (>220)
+    gray_block_mean = float(normalized[300:440, 260:400].mean())
+    assert gray_block_mean < 195.0, f"Shaded gray diagram bleached to {gray_block_mean}"
+    assert float(normalized[20:50, 20:50].mean()) > 240.0

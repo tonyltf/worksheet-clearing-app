@@ -293,3 +293,53 @@ class JobStorage:
         except ValueError:
             return None
         return candidate if candidate.is_file() else None
+
+    def prune_intermediate_caches(self, retention_days: int) -> dict[str, int]:
+        """Remove heavy Stage 2-4 cache files from completed jobs older than ``retention_days``.
+
+        Preserves user-facing artifacts (``*_orig.png``, ``*_clean.png``, ``*_mask.png``,
+        ``cleaned_worksheet.pdf``) and input uploads so history browsing and exports keep working.
+        """
+        if retention_days <= 0:
+            return {"jobs_pruned": 0, "files_removed": 0, "bytes_freed": 0}
+
+        import time
+
+        cutoff_ts = time.time() - float(retention_days) * 86400.0
+        cache_suffixes = (
+            "_norm.png",
+            "_prob.png",
+            "_printed.png",
+            "_full_inpainted.png",
+            "_region_labels.png",
+        )
+        jobs_pruned = 0
+        files_removed = 0
+        bytes_freed = 0
+
+        for rec in self.list_jobs(limit=1000, status="completed"):
+            out_dir = self.job_dir(rec.job_id) / "outputs"
+            if not out_dir.is_dir():
+                continue
+            pruned_this_job = False
+            for path in out_dir.iterdir():
+                if not path.is_file() or not path.name.endswith(cache_suffixes):
+                    continue
+                try:
+                    stat = path.stat()
+                    if stat.st_mtime < cutoff_ts:
+                        size = stat.st_size
+                        path.unlink(missing_ok=True)
+                        files_removed += 1
+                        bytes_freed += size
+                        pruned_this_job = True
+                except OSError:
+                    continue
+            if pruned_this_job:
+                jobs_pruned += 1
+
+        return {
+            "jobs_pruned": jobs_pruned,
+            "files_removed": files_removed,
+            "bytes_freed": bytes_freed,
+        }

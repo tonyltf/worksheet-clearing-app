@@ -10,6 +10,7 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from app.pipeline.color_context import PageColorContext
 from app.pipeline.runtime import DeviceType, create_ort_session
 from app.pipeline.s3_segment import (
     compute_tile_starts,
@@ -20,6 +21,7 @@ from app.pipeline.s3_segment import (
 
 def detect_printed_rules_detailed(
     image_bgr: np.ndarray,
+    color_ctx: PageColorContext | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int, int, int]]]:
     """Detect straight printed rules and rectangular fill-in-the-blank answer boxes ``[ ]``.
 
@@ -33,9 +35,13 @@ def detect_printed_rules_detailed(
     """
     h, w = image_bgr.shape[:2]
     min_dim = min(h, w)
-    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    l_ch = lab[:, :, 0]
-    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+    ctx = (
+        color_ctx
+        if (color_ctx is not None and color_ctx.shape == (h, w))
+        else PageColorContext.from_bgr(image_bgr)
+    )
+    l_ch = ctx.l_ch
+    chroma = ctx.chroma
 
     # Neutral dark/gray ink (covers crisp black underlines and light-gray thin answer-box borders)
     neutral_dark = ((l_ch < 210.0) & (chroma < 15.0)).astype(np.uint8)
@@ -183,7 +189,10 @@ def detect_printed_rules(image_bgr: np.ndarray) -> np.ndarray:
     return cv2.bitwise_or(long_rules, box_borders)
 
 
-def detect_printed_circled_numbers(image_bgr: np.ndarray) -> np.ndarray:
+def detect_printed_circled_numbers(
+    image_bgr: np.ndarray,
+    color_ctx: PageColorContext | None = None,
+) -> np.ndarray:
     """Detect small neutral-black printed circled question numerals (e.g. ``① ② ③ ④ ⑤``).
 
     Uses ``cv2.RETR_TREE`` contour hierarchy to match only geometrically crisp, small circular
@@ -191,9 +200,13 @@ def detect_printed_circled_numbers(image_bgr: np.ndarray) -> np.ndarray:
     handwritten ``0``/``O`` characters.
     """
     h, w = image_bgr.shape[:2]
-    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    l_ch = lab[:, :, 0]
-    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+    ctx = (
+        color_ctx
+        if (color_ctx is not None and color_ctx.shape == (h, w))
+        else PageColorContext.from_bgr(image_bgr)
+    )
+    l_ch = ctx.l_ch
+    chroma = ctx.chroma
 
     neutral_dark = ((l_ch < 192.0) & (chroma < 14.0)).astype(np.uint8) * 255
     # Seal 1px anti-aliasing breaks on tiny printed circles without filling their interior hole
@@ -286,6 +299,7 @@ def detect_printed_circled_numbers(image_bgr: np.ndarray) -> np.ndarray:
 def detect_printed_math_operators(
     image_bgr: np.ndarray,
     box_bboxes: list[tuple[int, int, int, int]],
+    color_ctx: PageColorContext | None = None,
 ) -> np.ndarray:
     """Protect crisp neutral-black printed math operators (``+``, ``-``, ``=``, ``×``, ``÷``)
     situated in the horizontal gaps directly between/adjacent to detected answer boxes."""
@@ -294,9 +308,13 @@ def detect_printed_math_operators(
     if not box_bboxes:
         return ops_mask
 
-    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    l_ch = lab[:, :, 0]
-    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+    ctx = (
+        color_ctx
+        if (color_ctx is not None and color_ctx.shape == (h, w))
+        else PageColorContext.from_bgr(image_bgr)
+    )
+    l_ch = ctx.l_ch
+    chroma = ctx.chroma
 
     # Crisp dark printed black ink only (excludes lighter graphite pencil and colored pen)
     crisp_black = ((l_ch < 155.0) & (chroma < 12.0)).astype(np.uint8)
@@ -365,7 +383,7 @@ def detect_printed_math_operators(
     return ops_mask
 
 
-def refine_mask(
+def refine_mask_detailed(
     prob_mask: np.ndarray,
     threshold: float = 0.45,
     dilation_iterations: int = 2,
@@ -373,14 +391,12 @@ def refine_mask(
     use_hysteresis: bool = True,
     image_bgr: np.ndarray | None = None,
     printed_mask: np.ndarray | None = None,
-) -> np.ndarray:
-    """Threshold Stage 3 probability map with printed-box/rule/text protection, hysteresis, and dilation.
+    color_ctx: PageColorContext | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Threshold Stage 3 probability map and also return detected answer-box wall barriers.
 
-    1. Guards rectangular answer-box perimeters, straight printed underlines, printed circled
-       question numbers (``①–⑳``), printed math operators (``+``, ``=``), and IS-Net confident
-       printed text BEFORE hysteresis so boxes and printed symbols never fuse with handwriting.
-    2. Uses dual-threshold hysteresis + tight ink-aware halo completion so detected handwriting
-       strokes are cleanly enclosed without eating box walls or adjacent printed glyphs.
+    Returns:
+        Tuple ``(dilated_mask_u8, box_borders_u8 | None)``.
     """
     if prob_mask.dtype != np.uint8:
         raise ValueError(f"Expected uint8 probability mask, got {prob_mask.dtype}")
@@ -398,13 +414,19 @@ def refine_mask(
     protected_strict: np.ndarray | None = None
     protected_rules: np.ndarray | None = None
     confident_printed: np.ndarray | None = None
+    box_borders_u8: np.ndarray | None = None
     l_ch: np.ndarray | None = None
     chroma: np.ndarray | None = None
+    ctx: PageColorContext | None = None
 
     if image_bgr is not None:
-        lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-        l_ch = lab[:, :, 0]
-        chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+        ctx = (
+            color_ctx
+            if (color_ctx is not None and color_ctx.shape == (h, w))
+            else PageColorContext.from_bgr(image_bgr)
+        )
+        l_ch = ctx.l_ch
+        chroma = ctx.chroma
 
     if printed_mask is not None:
         # Protect glyphs where IS-Net says printed >= 0.45 and printed > handwriting
@@ -419,9 +441,11 @@ def refine_mask(
         prob_work[confident_printed] = 0
 
     if image_bgr is not None and l_ch is not None and chroma is not None:
-        long_rules_u8, box_borders_u8, box_bboxes = detect_printed_rules_detailed(image_bgr)
-        circled_u8 = detect_printed_circled_numbers(image_bgr)
-        ops_u8 = detect_printed_math_operators(image_bgr, box_bboxes)
+        long_rules_u8, box_borders_u8, box_bboxes = detect_printed_rules_detailed(
+            image_bgr, color_ctx=ctx
+        )
+        circled_u8 = detect_printed_circled_numbers(image_bgr, color_ctx=ctx)
+        ops_u8 = detect_printed_math_operators(image_bgr, box_bboxes, color_ctx=ctx)
 
         k3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         long_guard = cv2.dilate(long_rules_u8, k3, iterations=1) > 0
@@ -443,7 +467,7 @@ def refine_mask(
     high_cutoff = int(round(threshold * 255.0))
     strong = prob_work >= high_cutoff
     if not np.any(strong):
-        return np.zeros_like(prob_mask, dtype=np.uint8)
+        return np.zeros_like(prob_mask, dtype=np.uint8), box_borders_u8
 
     if use_hysteresis:
         low_cutoff = int(round(max(0.14, threshold * 0.60) * 255.0))
@@ -476,7 +500,7 @@ def refine_mask(
         binary = filtered
 
     if not np.any(binary):
-        return np.ascontiguousarray(binary, dtype=np.uint8)
+        return np.ascontiguousarray(binary, dtype=np.uint8), box_borders_u8
 
     # Tight ink-aware stroke halo completion on large pages: absorb immediately adjacent
     # stroke fringe pixels within 2px while staying strictly out of printed rules, boxes & glyphs.
@@ -503,7 +527,7 @@ def refine_mask(
         grown = (np.isin(lbl_ink, ink_seeds)).astype(np.uint8) * 255
 
     if dilation_iterations == 0:
-        return np.ascontiguousarray(grown, dtype=np.uint8)
+        return np.ascontiguousarray(grown, dtype=np.uint8), box_borders_u8
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     dilated = cv2.dilate(grown, kernel, iterations=dilation_iterations)
@@ -528,17 +552,42 @@ def refine_mask(
         )
         dilated[protected_long & (~rule_cross)] = 0
 
-    return np.ascontiguousarray(dilated, dtype=np.uint8)
+    return np.ascontiguousarray(dilated, dtype=np.uint8), box_borders_u8
+
+
+def refine_mask(
+    prob_mask: np.ndarray,
+    threshold: float = 0.45,
+    dilation_iterations: int = 2,
+    min_component_area: int | None = None,
+    use_hysteresis: bool = True,
+    image_bgr: np.ndarray | None = None,
+    printed_mask: np.ndarray | None = None,
+    color_ctx: PageColorContext | None = None,
+) -> np.ndarray:
+    """Threshold Stage 3 probability map with printed-rule/box/text guards, hysteresis, and dilation."""
+    dilated, _ = refine_mask_detailed(
+        prob_mask=prob_mask,
+        threshold=threshold,
+        dilation_iterations=dilation_iterations,
+        min_component_area=min_component_area,
+        use_hysteresis=use_hysteresis,
+        image_bgr=image_bgr,
+        printed_mask=printed_mask,
+        color_ctx=color_ctx,
+    )
+    return dilated
 
 
 def extract_mask_regions(
     dilated_mask: np.ndarray,
     keep_ids: set[int] | None = None,
+    barrier_mask: np.ndarray | None = None,
 ) -> tuple[list[dict[str, object]], np.ndarray]:
     """Group nearby detected handwriting strokes into clickable worksheet sections.
 
-    Uses a tight grouping radius so separate handwritten answers and adjacent printed
-    elements stay cleanly isolated instead of merging into large overlapping boxes.
+    Uses a tight grouping radius and optional ``barrier_mask`` (e.g. detected answer-box walls)
+    so strokes on opposite sides of a box border never merge into one region.
     """
     h, w = dilated_mask.shape[:2]
     if not np.any(dilated_mask):
@@ -553,6 +602,15 @@ def extract_mask_regions(
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (group_k, group_k)),
         iterations=1,
     )
+    if barrier_mask is not None and barrier_mask.shape[:2] == (h, w) and np.any(barrier_mask):
+        barrier_wall = cv2.dilate(
+            (barrier_mask > 0).astype(np.uint8) * 255,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+            iterations=1,
+        )
+        # Prevent grouping dilation from bridging across printed box borders, while never
+        # erasing actual mask pixels that genuinely cross a barrier.
+        grouped[(barrier_wall > 0) & (dilated_mask <= 127)] = 0
 
     num_labels, raw_labels, stats, _ = cv2.connectedComponentsWithStats(grouped, connectivity=8)
 
@@ -652,46 +710,62 @@ def _fill_isolated_paper_strokes(
     image_bgr: np.ndarray,
     binary_mask: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Separate masked components sitting purely on clean white paper from those touching print.
+    """Separate masked components sitting purely on uniform paper or flat pastel banners.
 
-    Strokes isolated on blank paper are filled with smooth local paper background (preventing
-    dark ink ghosts and avoiding redundant LaMa passes), while every stroke touching printed
-    text, underlines, or boxes is returned in ``remaining_mask`` for LaMa reconstruction.
+    Strokes isolated on blank white paper OR uniform flat colored banners (low surrounding
+    ring variance and no dark printed ink touching the ring) are filled directly with their
+    local ring-median background color (preventing ink bleed/ghosts and avoiding redundant
+    LaMa passes). Every stroke touching printed text, underlines, boxes, or color edges is
+    returned in ``remaining_mask`` for structural LaMa reconstruction.
     """
     h, w = binary_mask.shape[:2]
     if max(h, w) < 600:
         return image_bgr.copy(), binary_mask.copy()
 
     lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
-    unmasked_dark = (lab[:, :, 0] < 185) & (binary_mask == 0)
+    l_ch = lab[:, :, 0]
+    unmasked_dark = (l_ch < 185) & (binary_mask == 0)
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
-    paper_fill_mask = np.zeros_like(binary_mask)
     remaining_mask = np.zeros_like(binary_mask)
-    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    working = image_bgr.copy()
 
     for lbl in range(1, num_labels):
         x = int(stats[lbl, cv2.CC_STAT_LEFT])
         y = int(stats[lbl, cv2.CC_STAT_TOP])
         bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
         bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-        x1, y1 = max(0, x - 4), max(0, y - 4)
-        x2, y2 = min(w, x + bw + 4), min(h, y + bh + 4)
+        x1, y1 = max(0, x - 6), max(0, y - 6)
+        x2, y2 = min(w, x + bw + 6), min(h, y + bh + 6)
 
         comp = (labels[y1:y2, x1:x2] == lbl).astype(np.uint8) * 255
-        ring = (cv2.dilate(comp, ring_kernel, iterations=1) > 0) & (comp == 0)
+        roi_mask = binary_mask[y1:y2, x1:x2]
+        ring = (cv2.dilate(comp, ring_kernel, iterations=1) > 0) & (roi_mask == 0)
+        if int(np.count_nonzero(ring)) < 12:
+            remaining_mask[y1:y2, x1:x2][comp > 0] = 255
+            continue
+
         dark_touch = int(np.count_nonzero(ring & unmasked_dark[y1:y2, x1:x2]))
-        if dark_touch <= 4:
-            paper_fill_mask[y1:y2, x1:x2][comp > 0] = 255
+        if dark_touch > 4:
+            remaining_mask[y1:y2, x1:x2][comp > 0] = 255
+            continue
+
+        roi_img = working[y1:y2, x1:x2]
+        ring_bgr = roi_img[ring].astype(np.float32)
+        ring_l = l_ch[y1:y2, x1:x2][ring].astype(np.float32)
+        ring_std_max = float(np.max(np.std(ring_bgr, axis=0)))
+        ring_l_med = float(np.median(ring_l))
+
+        # Accept both clean white paper AND uniform flat pastel panels (low color variance)
+        if ring_l_med >= 145.0 and ring_std_max <= 15.0:
+            fill_bgr = np.median(ring_bgr, axis=0).astype(np.float32)
+            alpha = cv2.GaussianBlur(comp.astype(np.float32) / 255.0, (3, 3), 0)[:, :, None]
+            alpha = np.where(comp[:, :, None] > 0, np.maximum(alpha, 0.85), alpha)
+            blended = roi_img.astype(np.float32) * (1.0 - alpha) + fill_bgr[None, None, :] * alpha
+            working[y1:y2, x1:x2] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
         else:
             remaining_mask[y1:y2, x1:x2][comp > 0] = 255
-
-    working = image_bgr.copy()
-    if np.any(paper_fill_mask):
-        bg_est = cv2.medianBlur(cv2.dilate(working, np.ones((9, 9), dtype=np.uint8)), 31)
-        alpha = cv2.GaussianBlur(paper_fill_mask.astype(np.float32) / 255.0, (3, 3), 0)[:, :, None]
-        blended = working.astype(np.float32) * (1.0 - alpha) + bg_est.astype(np.float32) * alpha
-        working = np.clip(np.round(blended), 0, 255).astype(np.uint8)
 
     return working, remaining_mask
 
@@ -1018,6 +1092,7 @@ def inpaint_worksheet(
     device: DeviceType = "auto",
     mask_is_binary: bool = False,
     printed_mask: np.ndarray | None = None,
+    color_ctx: PageColorContext | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Dilate the Stage 3 mask and run LaMa inpainting to erase handwriting and restore lines."""
     if image.dtype != np.uint8:
@@ -1038,6 +1113,7 @@ def inpaint_worksheet(
             dilation_iterations=dilation_iterations,
             image_bgr=image,
             printed_mask=printed_mask,
+            color_ctx=color_ctx,
         )
 
     active_backend = backend or load_inpainting_backend(

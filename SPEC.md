@@ -28,72 +28,80 @@ worksheet-clearing-app/
 │   └── environment.json         # Repo-scoped cloud setup & auto-started terminals
 ├── scripts/
 │   ├── download_models.py       # Downloads IS-Net & LaMa ONNX weights
+│   ├── export_training_data.py  # Exports reviewed inputs/masks ZIP for IS-Net fine-tuning
 │   ├── install_rocm_deps.py     # Installs Python deps in ROCm image preserving GPU ORT
 │   └── verify_ort_parity.py     # Verifies GPU EP vs CPU numerical parity on IS-Net & LaMa
 ├── app/
-│   ├── main.py                  # FastAPI entrypoint (lifespan recovery, /health, frontend static mount)
-│   ├── config.py                # Env/.env settings (model paths, DEVICE/SEGMENT_DEVICE/LAMA_DEVICE, SQLite path, MIGraphX/MIOpen caches, tile size, PDF DPI)
+│   ├── main.py                  # FastAPI entrypoint (lifespan recovery + cache TTL pruning, /health, frontend static mount)
+│   ├── config.py                # Env/.env settings (model paths, DEVICE/SEGMENT_DEVICE/LAMA_DEVICE, deskew, prewarm, cache TTL, MIGraphX/MIOpen caches)
 │   ├── db.py                    # WAL-mode SQLite metadata database (jobs + feedback_samples + legacy JSON auto-migration)
 │   ├── events.py                # Dual-mode SSE broker (Redis Pub/Sub + in-process asyncio.Queue)
-│   ├── schemas.py               # Pydantic v2 API, region, and job state models
-│   ├── storage.py               # Job metadata (SQLite WAL), SSE publish hook & filesystem artifact storage
+│   ├── schemas.py               # Pydantic v2 API, region, OutputMode/PdfQuality, and job state models
+│   ├── storage.py               # Job metadata (SQLite WAL), intermediate cache TTL pruning, SSE publish hook & filesystem artifacts
 │   ├── api/
-│   │   └── routes.py            # /jobs, /events, /cancel, /retry, /reprocess, /propagate-keep, /touchup, /files, /result, /export/a4
+│   │   └── routes.py            # /jobs, /events, /cancel, /retry, /reprocess, /propagate-keep, /touchup, /files, /result, /export/a4, /feedback/export, /storage/prune-cache
 │   ├── worker/
-│   │   └── tasks.py             # Async queue consumer, startup recovery, cancel/retry, fast Stage 4+5 reprocess_job
+│   │   └── tasks.py             # Async queue consumer, startup warmup & recovery, cancel/retry, fast Stage 4+5 reprocess_job
 │   └── pipeline/
+│       ├── color_context.py     # Shared CIELAB PageColorContext eliminating duplicate full-page BGR2LAB conversions
+│       ├── layout_prior.py      # Optional ONNX DocLayout-YOLO figure/title semantic layout prior
 │       ├── runtime.py           # ONNX Runtime provider selection (MIGraphX/ROCm/CUDA/DirectML/CPU) & safe fallback
-│       ├── orchestrator.py      # Deterministic end-to-end 5-stage pipeline runner
-│       ├── s1_dewarp.py         # EXIF orient, 300 DPI PDF rasterization, quad detection & homography
-│       ├── s2_illumination.py   # Shadow & paper-tint normalization (diagram-preserving)
-│       ├── s3_segment.py        # Overlapping tile handwriting segmentation (4-class IS-Net ONNX / PyTorch / Heuristic)
-│       ├── s4_inpaint.py        # Rule/box/circled/operator protection, hysteresis dilation, region extraction & hybrid LaMa ONNX inpainting
-│       ├── s5_postprocess.py    # Background whitening, bw_print, A4 scaling, PNG/multi-page PDF export
-│       └── feedback.py          # Persistent Keep/Erase visual signature learning (SQLite) & cross-page pattern matching
+│       ├── orchestrator.py      # Deterministic end-to-end 5-stage pipeline runner + GPU warmup()
+│       ├── s1_dewarp.py         # EXIF orient, 300 DPI PDF rasterization, quad homography, fine scanner deskew & optional UVDoc unwarp
+│       ├── s2_illumination.py   # Shadow & paper-tint normalization (colored + grayscale diagram protection, shadow noise clamping)
+│       ├── s3_segment.py        # Overlapping tile handwriting segmentation (4-class IS-Net ONNX + dual-scale global prior + optional layout prior)
+│       ├── s4_inpaint.py        # Rule/box/circled/operator protection, barrier-aware region grouping, uniform-bg fill & hybrid LaMa ONNX inpainting
+│       ├── s5_postprocess.py    # Soft-knee whitening, grayscale_clean, bw_print, auto-oriented A4 scaling, native-res lossless/compact PDF export
+│       └── feedback.py          # Persistent Keep/Erase visual signature learning (SQLite), cross-page matching & active-learning ZIP export
 ├── frontend/                    # React + TypeScript + Vite Web Studio
-├── models/                      # Pretrained weights (segment_isnet.onnx, lama_fp32.onnx)
-└── tests/                       # Pytest suite (50 unit & integration tests)
+├── models/                      # Pretrained weights (segment_isnet.onnx, lama_fp32.onnx; optional layout_doc.onnx, uvdoc.onnx)
+└── tests/                       # Pytest suite (58 unit & integration tests)
 ```
 
 ---
 
 ## 3. Functional Requirements & Pipeline Specifications
 
-### Stage 1: Document Detection, PDF Rasterization & Perspective Warping (`s1_dewarp.py`)
+### Stage 1: Document Detection, PDF Rasterization, Perspective Warping & Fine Deskew (`s1_dewarp.py`)
 - **Input:** Raw smartphone photo (`JPEG/PNG/WebP/HEIC`, up to 20 MB), flatbed scan, or **multi-page PDF** (up to 30 pages / 50 MB).
 - **Behavior:**
   - Multi-page PDFs are rasterized page-by-page at native **300 DPI** (`pypdfium2`, `~2480×3508` px for A4) without destructive downscaling.
   - Auto-correct EXIF orientation prior to processing.
-  - Detect page contours using grayscale conversion, Gaussian blur, Canny edge detection, and 4-point convex polygon approximation.
-  - If a valid quadrilateral covering `>35%` of the image area is found (and not already full-frame), apply a 4-point perspective transform (`cv2.getPerspectiveTransform` + `cv2.warpPerspective`) at native page resolution.
-  - If the input is already a cropped scan or PDF page with no outer border, skip warping gracefully without cropping content.
+  - Detect page contours using grayscale conversion, Gaussian blur, Canny edge detection, and 4-point convex polygon approximation; apply 4-point homography at native resolution when desk borders are present.
+  - Optional curved-page unwarping via `models/uvdoc.onnx` (`ENABLE_CURVED_UNWARP=true`) remaps the full native scan via `cv2.remap` for curved open workbooks.
+  - **Automatic Fine Scanner Deskew (`ENABLE_DESKEW=true`):** Combines Sobel-Y horizontal Hough line consensus with a coarse-to-fine projection-profile sharpness sweep (`±0.25°–6°`) to straighten skewed flatbed scans and residual camera tilt at full native resolution with clean paper-color corner fill.
 
 ### Stage 2: Illumination & Shadow Normalization (`s2_illumination.py`)
 - **Behavior:**
-  - Estimate uneven paper lighting per BGR channel using morphological dilation (`7×7` kernel) followed by a large-kernel median blur (`cv2.medianBlur`, kernel `51` or scaled to image width).
-  - Protect solid colored diagrams/banners from being absorbed into the background illumination estimate by interpolating surrounding paper illumination across localized high-saturation blocks.
-  - Divide the original BGR image by the estimated background illumination map (`cv2.divide(..., scale=255)`) to neutralize shadows and yellow lighting while keeping printed text, colored illustrations, and ink intact.
+  - Estimate uneven paper lighting per BGR channel using morphological dilation (`7×7` kernel) followed by a large-kernel median blur (`cv2.medianBlur`, kernel `51`–`151`) plus edge-preserving bilateral smoothing on paper regions.
+  - Protect both solid colored diagrams/banners (saturation elevation) and compact interior grayscale shaded diagrams (bounded low-luminance blocks not spanning page borders) by interpolating surrounding paper illumination across them.
+  - Apply luminance-anchored normalization with bounded per-channel white-balance (`[0.78, 1.28]`) and a deep-shadow floor (`>= 48`) to remove yellow lighting and shadows without amplifying shadow chroma noise.
 
-### Stage 3: Semantic Handwriting Segmentation (`s3_segment.py`)
+### Stage 3: Semantic Handwriting Segmentation (`s3_segment.py`, `layout_prior.py`)
 - **Model:** Supports ONNX Runtime or PyTorch inference using a 4-class Dichotomous Image Segmentation (**IS-Net**, `guoguo27/handwriting-segmenter` fine-tuned from `Inoob/DIS-Handwriting-Remover`, Apache-2.0) or DeepLabv3+ model, plus a chromatic/graphite heuristic fallback.
   - 4-class IS-Net predicts `{0: background, 1: printed, 2: handwriting, 3: handwriting-over-print}` and returns both handwriting probability (`p[2] + p[3]`, fused with thin chromatic pen detection) and printed-text probability (`p[1]`) in a single pass.
+  - **Dual-Scale Global Context Prior (`ENABLE_GLOBAL_CONTEXT_PRIOR=true`):** Runs one static-shape full-page overview pass on multi-tile scans to damp large-header/diagram false positives without touching high-confidence handwriting or triggering MIGraphX recompiles.
+  - **Optional DocLayout-YOLO Semantic Prior (`models/layout_doc.onnx`):** Protects B&W/grayscale figures and colored printed titles semantically when weights are present.
   - Protects solid colored illustrations, narrow pastel equation banners, and collinear machine-spaced colored dotted dividers while preserving genuine crossing pen strokes (e.g. red checkmarks crossing colored shapes).
 - **Tiled Inference:**
   - Never downscales the full page; slices into overlapping tiles (`512×512` or `1024×1024`, `overlap = 64` px; pinned to static `1024×1024` on `MIGraphXExecutionProvider` to avoid dynamic-shape recompilation) with 2D Hann-tapered blending weights along overlap borders to eliminate seam artifacts.
-  - Outputs a single-channel probability mask (`0–255`, `uint8`) where foreground = handwritten pencil/pen strokes and grading marks, and background = paper + printed text/lines.
+  - Shares a single `PageColorContext` (`l_ch`, `a_ch`, `b_ch`, `chroma`) across Stages 3, 4, and feedback extraction.
 - **Sensitivity Parameter:** Exposes `threshold` (`0.1` to `0.9`, default `0.45`) tunable both at upload time and post-upload via `/reprocess`.
 
 ### Stage 4: Rule Protection, Mask Refinement, Region Extraction & Generative Inpainting (`s4_inpaint.py`)
 - **Printed-Rule, Box, Circled-Number & Operator Protection:** Detects skew-tolerant (`±2°`) thin neutral-black horizontal/vertical printed rules, verifies 4-wall rectangular fill-in-the-blank answer boxes (`[ ]`) so box borders stay strictly separated from interior handwritten answers, and guards printed circled question numbers (`①–⑳`) and printed math operators (`+`, `-`, `=`, `×`, `÷`, `→`) between boxes before hysteresis and dilation while still allowing genuine colored pen crossings.
 - **Hysteresis & Mask Dilation:** Applies dual-threshold hysteresis stroke completion (`0.60 × threshold` weak support connected to strong seeds), resolution-scaled speckle cleanup, crisp-black printed-glyph guarding, ink-aware halo growth (blocked from protected rules/boxes/glyphs), and `cv2.dilate` (`3×3` elliptical kernel, `iterations=1–3`) to enclose pencil/ink halos cleanly.
-- **Interactive Region Extraction & Learned Keep/Erase Profile (`feedback.py`):** Groups detected strokes into clickable bounding-box sections (`id, x, y, width, height, area, action, auto_kept`) and supports selectively excluding user-marked `keep` regions before/after inpainting via instant cached compositing. Selective manual KEEP/ERASE edits update a persistent SQLite table (`feedback_samples` inside `storage/clearsheet.db`) of 14-dimensional visual/spatial region descriptors that automatically protect matching printed elements on future uploads (`use_learned_profile=true`) or across remaining pages of a multi-page workbook (`/propagate-keep`).
-- **Hybrid LaMa Inpainting:** Fills isolated strokes sitting purely on blank white paper with smooth local paper background (eliminating dark ink ghosts and speeding up CPU runs), and passes every stroke touching printed underlines, boxes, or text into native-resolution tiled **LaMa ONNX** (`models/lama_fp32.onnx`, or optional `simple-lama-inpainting` / line-preserving OpenCV fallback) to reconstruct broken lines and grid geometry.
+- **Box-Barrier-Aware Region Extraction & Learned Keep/Erase Profile (`feedback.py`):** Groups detected strokes into clickable bounding-box sections (`id, x, y, width, height, area, action, auto_kept`) while blocking grouping dilation across detected `box_borders` walls so interior box answers never fuse with outside marks. Selective manual KEEP/ERASE edits update `feedback_samples` inside `storage/clearsheet.db`, and `/api/v1/feedback/export` exports reviewed inputs/masks for fine-tuning.
+- **Hybrid LaMa Inpainting:** Fills isolated strokes sitting purely on uniform blank white paper **or** flat uniform pastel banners via local ring-median background fill (eliminating ink bleed/smudges and redundant LaMa passes), and passes every stroke touching printed underlines, boxes, text, or color edges into native-resolution tiled **LaMa ONNX** (`models/lama_fp32.onnx`, or optional `simple-lama-inpainting` / line-preserving OpenCV fallback).
 
-### Stage 5: Print Post-Processing & Export (`s5_postprocess.py`)
+### Stage 5: Print Post-Processing & Native Auto-Oriented Export (`s5_postprocess.py`)
 - **Output Modes:**
-  - `color_clean` (Default): Preserves colored illustrations/headers while snapping near-white neutral paper pixels (`L > 240` in 8-bit CIELAB) to pure `#FFFFFF` for ink-saving printing.
-  - `bw_print`: Converts to crisp high-contrast `#000000` ink on `#FFFFFF` background without amplifying faint gray residuals (`C=22`, `gray > 205 -> 255`).
-- **A4 Layout Formatting:** Fits output onto standard A4 canvas (`2480×3508` px at 300 DPI) with configurable print margins (`0 mm` Full A4 default; optional `5 / 10 / 15 mm` borders) and exports as lossless PNG or multi-page A4 PDF (`img2pdf`).
+  - `color_clean` (Default): Smooth soft-knee neutral paper whitening (eliminating contour banding while snapping `L > 240` paper to pure `#FFFFFF`), subtle dark-ink sharpening, and full color diagram preservation.
+  - `grayscale_clean`: Pure `#FFFFFF` white paper + crisp high-contrast dark text while preserving smooth grayscale shading for 3D geometry, charts, and diagrams (ideal for monochrome laser printers).
+  - `bw_print`: Crisp binary `#000000` ink on `#FFFFFF` paper (`C=22`, `gray > 205 -> 255`).
+- **Auto-Oriented A4 & Native-Resolution PDF Export:**
+  - `fit_to_a4_canvas(..., auto_orient=True)` packs portrait pages onto `2480×3508` px and landscape pages onto `3508×2480` px (preventing 50% landscape shrinkage).
+  - `export_pdf_bytes(..., margin_mm, auto_orient=True, quality="lossless"|"compact")` embeds full **native-resolution** pages directly into auto-oriented A4 vector coordinates via `img2pdf` (zero raster downscaling or bicubic blur), supporting both lossless PNG embedding and ~10× smaller `compact` print PDFs (4:4:4 Q=92 JPEG for color, lossless 8-bit grayscale PNG for grayscale/B&W).
 
 ---
 
@@ -102,7 +110,7 @@ worksheet-clearing-app/
 ### `POST /api/v1/jobs`
 - **Request:** `multipart/form-data`
   - `files[]` (or `files`): One or more image files (`jpg`, `png`, `webp`, `heic`) and/or multi-page `.pdf` files.
-  - `mode`: `"color_clean" | "bw_print"` (default: `"color_clean"`).
+  - `mode`: `"color_clean" | "grayscale_clean" | "bw_print"` (default: `"color_clean"`).
   - `sensitivity`: `float` (`0.1–0.9`, default: `0.45`).
   - `auto_dewarp`: `bool` (default: `true`).
   - `use_learned_profile`: `bool` (default: `true`) — automatically auto-keep regions matching the persistent feedback profile.
@@ -149,19 +157,21 @@ worksheet-clearing-app/
 ### `POST /api/v1/jobs/{job_id}/cancel` & `POST /api/v1/jobs/{job_id}/retry`
 - `POST /api/v1/jobs/{job_id}/cancel`: Marks a `queued`/`processing` job as `status="failed"`, `stage="cancelled"`, clears Redis fan-in state, and publishes an SSE update so remaining queued page tasks skip immediately.
 - `POST /api/v1/jobs/{job_id}/retry` (`202 Accepted`): Validates that the job's persisted input files exist on disk, resets state to `queued`, and re-enqueues processing.
-- **Startup Recovery:** On FastAPI startup (`lifespan`), `recover_interrupted_jobs()` queries indexed `queued`/`processing` rows in `storage/clearsheet.db` and marks stale jobs left behind by a restart/crash as `failed` (`"Interrupted by service restart — click Retry to run again."`), leaving active Redis fan-in jobs untouched.
+- **Startup Recovery & Cache Maintenance:** On FastAPI startup (`lifespan`), `recover_interrupted_jobs()` marks stale interrupted jobs as retryable and `prune_intermediate_caches(cache_retention_days)` removes expired heavy Stage 2–4 intermediate PNGs while preserving final outputs.
 
 ### `POST /api/v1/jobs/{job_id}/reprocess`
-- **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched), `learn_feedback` (`bool`, default `true` — records selective Keep/Erase choices into `feedback_samples` in SQLite), and optional `page` (`1`-indexed integer to update **only that single page**, or omitted to update all pages in parallel).
+- **Request (`application/json`):** Any combination of `sensitivity` (`0.1–0.9`), `mode` (`"color_clean" | "grayscale_clean" | "bw_print"`), `output_format` (`"png" | "pdf"`), `keep_regions` (`{ "1": [3, 5] }` mapping 1-indexed page numbers to region IDs to keep untouched), `learn_feedback` (`bool`, default `true`), and optional `page` (`1`-indexed integer to update **only that single page**, or omitted to update all pages in parallel).
 - **Response (`202 Accepted`):** Updated `JobStatusResponse` (reuses cached Stage 2 & 3 intermediates, skips Stages 1–3, runs instant cached compositing when sensitivity did not change, and increments `revision` on completion).
 
 ### `POST /api/v1/jobs/{job_id}/pages/{page}/propagate-keep`
 - **Request (`application/json`):** `{ "keep_ids": [1, 4], "include_global_profile": false }`.
 - **Response (`200 OK`):** Applies `keep_ids` on `page`, records selective feedback into SQLite `feedback_samples`, matches visually/spatially similar regions across all remaining pages of the job via instant cached compositing, and returns `{ "job", "auto_kept_by_page", "total_auto_kept", "feedback" }`.
 
-### `GET /api/v1/feedback` & `DELETE /api/v1/feedback`
+### `GET /api/v1/feedback`, `DELETE /api/v1/feedback`, `GET /api/v1/feedback/export` & `POST /api/v1/storage/prune-cache`
 - `GET /api/v1/feedback`: Returns learned sample counts `{ "keep_count", "erase_count", "updated_at" }`.
 - `DELETE /api/v1/feedback`: Clears `feedback_samples` in `storage/clearsheet.db` and resets all learned counts to `0`.
+- `GET /api/v1/feedback/export?reviewed_only=false`: Streams a ZIP training dataset (`manifest.json`, `images/`, `masks/`, `cleaned/`) for fine-tuning IS-Net.
+- `POST /api/v1/storage/prune-cache?retention_days=14`: Prunes expired Stage 2–4 intermediate cache PNGs from completed jobs.
 
 ### `POST /api/v1/jobs/{job_id}/pages/{page}/touchup`
 - **Request:** `multipart/form-data` with `file` (PNG exported from HTML5 Canvas).
@@ -172,8 +182,8 @@ worksheet-clearing-app/
 - `DELETE /api/v1/jobs/{job_id}`: Deletes a saved job row from SQLite, removes its filesystem artifact directory (`storage/{job_id}/`), and cleans up Redis fan-in keys (`204 No Content`).
 
 ### `GET /api/v1/jobs/{job_id}/result` & `POST /api/v1/export/a4`
-- `GET /api/v1/jobs/{job_id}/result?format=png|pdf&page=1&fit_a4=true&margin_mm=0`: Downloads a single A4 PNG page or the full multi-page A4 PDF (including saved manual touch-ups). Defaults to `margin_mm=0` (Full A4) so already-A4 scans do not shrink; optional `5 / 10 / 15 mm` borders can be added for tightly cropped camera photos.
-- `POST /api/v1/export/a4`: Packs a single uploaded canvas image onto a 300 DPI A4 PNG or PDF (`margin_mm` defaults to `0.0`).
+- `GET /api/v1/jobs/{job_id}/result?format=png|pdf&page=1&fit_a4=true&margin_mm=0&quality=lossless|compact`: Downloads a single auto-oriented 300 DPI A4 PNG page or a native-resolution auto-oriented multi-page A4 PDF (including saved manual touch-ups, zero raster resampling).
+- `POST /api/v1/export/a4`: Packs a single uploaded canvas image onto an auto-oriented 300 DPI A4 PNG or native-resolution PDF (`margin_mm` defaults to `0.0`, `pdf_quality` defaults to `"lossless"`).
 
 ---
 

@@ -9,7 +9,7 @@ from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.schemas import DeviceType
+from app.schemas import DeviceType, PdfQuality
 
 
 class Settings(BaseSettings):
@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     # Optional explicit weight overrides
     segment_model_path: Path | None = None
     lama_model_path: Path | None = None
+    layout_model_path: Path | None = None
+    uvdoc_model_path: Path | None = None
 
     # Inference & scaling settings
     device: DeviceType = "auto"
@@ -50,6 +52,11 @@ class Settings(BaseSettings):
     inpaint_backend: Literal["auto", "onnx", "simple_lama", "opencv"] = "auto"
     page_concurrency: int = Field(default=2, ge=1, le=16)
     ort_intra_op_num_threads: int = Field(default=0, ge=0, le=64)
+    enable_deskew: bool = True
+    enable_curved_unwarp: bool = False
+    enable_global_context_prior: bool = True
+    prewarm_models: bool = False
+    cache_retention_days: int = Field(default=14, ge=0, le=3650)
 
     @field_validator("segment_device", "lama_device", mode="before")
     @classmethod
@@ -83,6 +90,7 @@ class Settings(BaseSettings):
     max_pdf_pages: int = Field(default=30, ge=1, le=100)
     pdf_render_dpi: float = Field(default=300.0, ge=150.0, le=600.0)
     default_margin_mm: float = 0.0
+    default_pdf_quality: PdfQuality = "lossless"
 
     # Queue & state backend
     redis_url: str = "redis://localhost:6379/0"
@@ -104,6 +112,26 @@ class Settings(BaseSettings):
         if self.lama_model_path and self.lama_model_path.exists():
             return self.lama_model_path
         for name in ("lama_fp32.onnx", "lama.onnx"):
+            candidate = self.models_dir / name
+            if candidate.exists():
+                return candidate
+        return None
+
+    def resolve_layout_model(self) -> Path | None:
+        """Return optional DocLayout-YOLO ONNX weights if present."""
+        if self.layout_model_path and self.layout_model_path.exists():
+            return self.layout_model_path
+        for name in ("layout_doc.onnx", "doclayout_yolo.onnx"):
+            candidate = self.models_dir / name
+            if candidate.exists():
+                return candidate
+        return None
+
+    def resolve_uvdoc_model(self) -> Path | None:
+        """Return optional UVDoc curved-page unwarping ONNX weights if present."""
+        if self.uvdoc_model_path and self.uvdoc_model_path.exists():
+            return self.uvdoc_model_path
+        for name in ("uvdoc.onnx", "UVDoc.onnx"):
             candidate = self.models_dir / name
             if candidate.exists():
                 return candidate

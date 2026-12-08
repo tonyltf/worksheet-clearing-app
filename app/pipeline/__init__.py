@@ -1,7 +1,13 @@
 """Modular 5-stage CV/ML worksheet clearing pipeline."""
 
 from app.pipeline.orchestrator import PagePipelineResult, WorksheetPipeline
-from app.pipeline.s1_dewarp import detect_document_quad, dewarp_document, load_image_with_exif
+from app.pipeline.s1_dewarp import (
+    deskew_document,
+    detect_document_quad,
+    dewarp_document,
+    estimate_skew_angle,
+    load_image_with_exif,
+)
 from app.pipeline.s2_illumination import normalize_illumination
 from app.pipeline.s3_segment import (
     HeuristicHandwritingBackend,
@@ -27,8 +33,10 @@ __all__ = [
     "PagePipelineResult",
     "SegmentationBackend",
     "WorksheetPipeline",
+    "deskew_document",
     "detect_document_quad",
     "dewarp_document",
+    "estimate_skew_angle",
     "export_pdf_bytes",
     "export_png_bytes",
     "fit_to_a4_canvas",

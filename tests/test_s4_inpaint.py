@@ -276,3 +276,32 @@ def test_circled_question_numbers_and_math_operators_protected() -> None:
     assert int(np.count_nonzero(ops[340:380, 520:565])) > 30, (
         "Printed '=' between boxes must be protected"
     )
+
+
+def test_barrier_aware_region_extraction_and_pastel_banner_fill() -> None:
+    import cv2
+
+    from app.pipeline.s4_inpaint import _fill_isolated_paper_strokes, extract_mask_regions
+
+    # 1. Two strokes separated by a thin 2px box wall within group_k must stay separate regions
+    mask = np.zeros((700, 700), dtype=np.uint8)
+    barrier = np.zeros((700, 700), dtype=np.uint8)
+    cv2.rectangle(barrier, (100, 100), (240, 220), 255, 2)
+    cv2.rectangle(mask, (180, 140), (237, 180), 255, -1)  # inside box, 3px from right wall
+    cv2.rectangle(mask, (243, 140), (290, 180), 255, -1)  # outside box, 3px from right wall
+
+    regions_no_barrier, _ = extract_mask_regions(mask)
+    regions_with_barrier, _ = extract_mask_regions(mask, barrier_mask=barrier)
+    assert len(regions_no_barrier) == 1
+    assert len(regions_with_barrier) == 2
+
+    # 2. Isolated red stroke on a uniform cyan pastel banner fills directly with banner color
+    banner = np.full((700, 700, 3), (240, 225, 185), dtype=np.uint8)
+    stroke_mask = np.zeros((700, 700), dtype=np.uint8)
+    cv2.line(banner, (280, 300), (360, 360), (25, 25, 220), 6)
+    cv2.line(stroke_mask, (280, 300), (360, 360), 255, 10)
+
+    filled, remaining = _fill_isolated_paper_strokes(banner, stroke_mask)
+    assert int(np.count_nonzero(remaining)) == 0, "Uniform pastel banner stroke should fill directly"
+    center_bgr = filled[330, 320]
+    assert np.all(np.abs(center_bgr.astype(int) - np.array([240, 225, 185])) <= 4)

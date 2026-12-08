@@ -20,6 +20,7 @@ import {
   type JobSummary,
   type OutputFormat,
   type OutputMode,
+  type PdfQuality,
 } from './api/client';
 import { CompareSlider } from './components/CompareSlider';
 import { PipelineProgress } from './components/PipelineProgress';
@@ -116,8 +117,9 @@ export function App() {
   const [cancelling, setCancelling] = useState<boolean>(false);
   const [retrying, setRetrying] = useState<boolean>(false);
 
-  // Export margin (0mm default avoids double borders on already-A4 flatbed scans)
+  // Export options: 0mm default avoids double borders on already-A4 flatbed scans
   const [exportMarginMm, setExportMarginMm] = useState<number>(0);
+  const [pdfQuality, setPdfQuality] = useState<PdfQuality>('lossless');
 
   const [job, setJob] = useState<JobStatusResponse | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -540,7 +542,7 @@ export function App() {
       } else if (touchupRef.current && touchupStrokes > 0) {
         const canvasBlob = await touchupRef.current.exportBlob();
         if (canvasBlob) {
-          const a4Blob = await exportCanvasToA4(canvasBlob, format, exportMarginMm);
+          const a4Blob = await exportCanvasToA4(canvasBlob, format, exportMarginMm, pdfQuality);
           triggerDownload(a4Blob, `worksheet_p${activePage.page}_a4.${format}`);
           return;
         }
@@ -548,7 +550,7 @@ export function App() {
 
       const url =
         format === 'pdf'
-          ? `/api/v1/jobs/${job.job_id}/result?format=pdf&fit_a4=true&margin_mm=${exportMarginMm}`
+          ? `/api/v1/jobs/${job.job_id}/result?format=pdf&margin_mm=${exportMarginMm}&quality=${pdfQuality}`
           : `/api/v1/jobs/${job.job_id}/result?format=png&page=${activePage.page}&fit_a4=true&margin_mm=${exportMarginMm}`;
       const res = await fetch(url);
       if (!res.ok) {
@@ -615,8 +617,9 @@ export function App() {
             <section className="hero-intro">
               <h1>Restore marked worksheets to crisp print-ready A4.</h1>
               <p>
-                Automatically flattens camera tilt, removes shadows, erases pencil, pen, and red
-                grading marks via tiled inference, and reconstructs broken answer underlines.
+                Automatically straightens scanner skew &amp; camera tilt, removes shadows, erases
+                pencil, pen, and red grading marks via tiled inference, and reconstructs broken
+                answer underlines.
               </p>
             </section>
 
@@ -635,6 +638,15 @@ export function App() {
                         onClick={() => setMode('color_clean')}
                       >
                         Color Clean
+                      </button>
+                      <button
+                        id="mode-grayscale-clean"
+                        type="button"
+                        className={mode === 'grayscale_clean' ? 'active' : ''}
+                        onClick={() => setMode('grayscale_clean')}
+                        title="Crisp white paper with smooth grayscale shading for diagrams"
+                      >
+                        Grayscale
                       </button>
                       <button
                         id="mode-bw-print"
@@ -667,7 +679,7 @@ export function App() {
                   </div>
 
                   <div className="control-field">
-                    <span className="control-label">Perspective</span>
+                    <span className="control-label">Geometry</span>
                     <label className="checkbox-pill" htmlFor="auto-dewarp-checkbox">
                       <input
                         id="auto-dewarp-checkbox"
@@ -675,7 +687,7 @@ export function App() {
                         checked={autoDewarp}
                         onChange={(e) => setAutoDewarp(e.target.checked)}
                       />
-                      Auto-dewarp page
+                      Auto-dewarp &amp; deskew
                     </label>
                   </div>
 
@@ -804,7 +816,13 @@ export function App() {
                             {item.page_count} {item.page_count === 1 ? 'page' : 'pages'}
                           </span>
                           <span>·</span>
-                          <span>{item.mode === 'bw_print' ? 'B&W' : 'Color'}</span>
+                          <span>
+                            {item.mode === 'bw_print'
+                              ? 'B&W'
+                              : item.mode === 'grayscale_clean'
+                                ? 'Grayscale'
+                                : 'Color'}
+                          </span>
                           <span>·</span>
                           <span>T {item.sensitivity.toFixed(2)}</span>
                         </div>
@@ -976,6 +994,15 @@ export function App() {
                       Color Clean
                     </button>
                     <button
+                      id="retune-mode-grayscale"
+                      type="button"
+                      className={tuneMode === 'grayscale_clean' ? 'active' : ''}
+                      onClick={() => setTuneMode('grayscale_clean')}
+                      title="Crisp white paper with smooth grayscale shading for diagrams"
+                    >
+                      Grayscale
+                    </button>
+                    <button
                       id="retune-mode-bw"
                       type="button"
                       className={tuneMode === 'bw_print' ? 'active' : ''}
@@ -1078,7 +1105,8 @@ export function App() {
             <div className="export-bar">
               <div className="export-left">
                 <div className="export-meta">
-                  A4 Print Layout · 2480×3508 px (300 DPI) ·{' '}
+                  Auto-Oriented A4 · Native Resolution ({activePage.image_width}×
+                  {activePage.image_height} px) ·{' '}
                   {exportMarginMm === 0
                     ? 'Full A4 (0mm extra border)'
                     : `${exportMarginMm}mm print margins`}
@@ -1102,6 +1130,34 @@ export function App() {
                         {mm === 0 ? '0mm (Full A4)' : `${mm}mm`}
                       </button>
                     ))}
+                  </div>
+
+                  <span className="export-margin-label" style={{ marginLeft: '0.75rem' }}>
+                    PDF Size
+                  </span>
+                  <div
+                    className="segmented segmented-xs"
+                    role="group"
+                    aria-label="PDF compression quality"
+                  >
+                    <button
+                      id="export-pdf-lossless"
+                      type="button"
+                      className={pdfQuality === 'lossless' ? 'active' : ''}
+                      onClick={() => setPdfQuality('lossless')}
+                      title="Lossless PNG pages inside PDF (maximum fidelity)"
+                    >
+                      Lossless
+                    </button>
+                    <button
+                      id="export-pdf-compact"
+                      type="button"
+                      className={pdfQuality === 'compact' ? 'active' : ''}
+                      onClick={() => setPdfQuality('compact')}
+                      title="High-quality print PDF (~10x smaller for multi-page color workbooks)"
+                    >
+                      Compact Print
+                    </button>
                   </div>
                 </div>
               </div>

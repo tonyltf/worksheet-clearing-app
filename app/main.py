@@ -25,6 +25,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         recover_interrupted_jobs(cfg)
+        if cfg.cache_retention_days > 0:
+            from app.storage import JobStorage
+
+            JobStorage(cfg).prune_intermediate_caches(cfg.cache_retention_days)
         yield
 
     application = FastAPI(

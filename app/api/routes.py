@@ -14,7 +14,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.config import Settings, get_settings
 from app.events import stream_job_events
-from app.pipeline.feedback import FeedbackProfileStore
+from app.pipeline.feedback import FeedbackProfileStore, export_reviewed_dataset_zip
 from app.pipeline.s1_dewarp import load_image_with_exif, render_pdf_pages
 from app.pipeline.s5_postprocess import export_pdf_bytes, export_png_bytes, fit_to_a4_canvas
 from app.schemas import (
@@ -26,6 +26,7 @@ from app.schemas import (
     JobSummary,
     OutputFormat,
     OutputMode,
+    PdfQuality,
     PropagateKeepRequest,
     PropagateKeepResponse,
 )
@@ -68,6 +69,37 @@ def reset_feedback_profile(
     """Clear all learned Keep/Erase preferences from the persistent feedback profile."""
     store = FeedbackProfileStore(settings.storage_dir, db_path=settings.resolve_database_path())
     return FeedbackStatsResponse(**store.clear())
+
+
+@router.get("/feedback/export")
+def export_feedback_training_dataset(
+    reviewed_only: bool = Query(default=False),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """Export completed or reviewed worksheet inputs/masks as a ZIP dataset for fine-tuning."""
+    zip_bytes, count = export_reviewed_dataset_zip(
+        storage_dir=settings.storage_dir,
+        db_path=settings.resolve_database_path(),
+        reviewed_only=reviewed_only,
+    )
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="clearsheet_training_dataset.zip"',
+            "X-Sample-Count": str(count),
+        },
+    )
+
+
+@router.post("/storage/prune-cache")
+def prune_storage_cache(
+    retention_days: int | None = Query(default=None, ge=0, le=3650),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, int]:
+    """Prune stale Stage 2-4 intermediate cache PNGs older than ``retention_days``."""
+    days = settings.cache_retention_days if retention_days is None else retention_days
+    return JobStorage(settings).prune_intermediate_caches(days)
 
 
 @router.get("/jobs", response_model=list[JobSummary])
@@ -114,10 +146,10 @@ async def create_job(
         )
 
     mode_raw = str(form.get("mode", "color_clean"))
-    if mode_raw not in ("color_clean", "bw_print"):
+    if mode_raw not in ("color_clean", "grayscale_clean", "bw_print"):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="mode must be 'color_clean' or 'bw_print'.",
+            detail="mode must be 'color_clean', 'grayscale_clean', or 'bw_print'.",
         )
     mode: OutputMode = mode_raw  # type: ignore[assignment]
 
@@ -459,6 +491,7 @@ def download_job_result(
     page: int = Query(default=1, ge=1),
     fit_a4: bool = Query(default=False),
     margin_mm: float = Query(default=0.0, ge=0.0, le=50.0),
+    quality: PdfQuality | None = Query(default=None),
     settings: Settings = Depends(get_settings),
 ) -> Response:
     """Download the final processed result (PNG page or multi-page A4 PDF)."""
@@ -473,9 +506,10 @@ def download_job_result(
         )
 
     target_format = format or record.output_format
+    pdf_quality: PdfQuality = quality or settings.default_pdf_quality
 
     if target_format == "pdf":
-        if record.pdf_filename and not fit_a4:
+        if record.pdf_filename and margin_mm == 0.0 and pdf_quality == "lossless":
             ensure_fresh_job_pdf(job_id, max(1, len(record.input_files)), storage)
             pdf_path = storage.resolve_output_file(job_id, record.pdf_filename)
             if pdf_path is not None:
@@ -485,6 +519,9 @@ def download_job_result(
                     filename=f"worksheet_{job_id[:8]}.pdf",
                 )
 
+        # Embed full native-resolution pages directly via img2pdf vector A4 layout (auto-oriented
+        # portrait/landscape with exact millimeter margins) — never raster-resample or crush
+        # landscape / high-DPI scans onto a fixed portrait bitmap!
         pages_bgr = []
         for idx in range(1, len(record.results) + 1):
             clean_path = storage.resolve_output_file(job_id, f"page_{idx}_clean.png")
@@ -493,14 +530,17 @@ def download_job_result(
             img = cv2.imread(str(clean_path), cv2.IMREAD_COLOR)
             if img is None:
                 continue
-            if fit_a4:
-                img = fit_to_a4_canvas(img, margin_mm=margin_mm)
             pages_bgr.append(img)
 
         if not pages_bgr:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No cleaned pages found")
 
-        pdf_bytes = export_pdf_bytes(pages_bgr)
+        pdf_bytes = export_pdf_bytes(
+            pages_bgr,
+            margin_mm=margin_mm,
+            auto_orient=True,
+            quality=pdf_quality,
+        )
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
@@ -517,7 +557,7 @@ def download_job_result(
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed reading page"
             )
-        a4_img = fit_to_a4_canvas(img, margin_mm=margin_mm)
+        a4_img = fit_to_a4_canvas(img, margin_mm=margin_mm, auto_orient=True)
         return Response(
             content=export_png_bytes(a4_img),
             media_type="image/png",
@@ -538,23 +578,30 @@ async def export_touchup_a4(
     file: UploadFile = File(...),
     output_format: Literal["png", "pdf"] = Form(default="png"),
     margin_mm: float = Form(default=0.0, ge=0.0, le=50.0),
+    pdf_quality: PdfQuality = Form(default="lossless"),
 ) -> Response:
-    """Pack a manually touched-up canvas image onto a 300 DPI A4 PNG (2480x3508) or PDF."""
+    """Pack a manually touched-up canvas image onto an auto-oriented 300 DPI A4 PNG or native-res PDF."""
     data = await file.read()
     if not data:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty image upload")
 
     img_bgr = load_image_with_exif(data)
-    a4_img = fit_to_a4_canvas(img_bgr, margin_mm=margin_mm)
 
     if output_format == "pdf":
-        pdf_bytes = export_pdf_bytes([a4_img])
+        # Preserve 100% of native canvas pixels inside an auto-oriented A4 PDF with exact margins
+        pdf_bytes = export_pdf_bytes(
+            [img_bgr],
+            margin_mm=margin_mm,
+            auto_orient=True,
+            quality=pdf_quality,
+        )
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
             headers={"Content-Disposition": 'attachment; filename="worksheet_a4.pdf"'},
         )
 
+    a4_img = fit_to_a4_canvas(img_bgr, margin_mm=margin_mm, auto_orient=True)
     return Response(
         content=export_png_bytes(a4_img),
         media_type="image/png",

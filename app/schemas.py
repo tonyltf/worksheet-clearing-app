@@ -6,8 +6,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-OutputMode = Literal["color_clean", "bw_print"]
+OutputMode = Literal["color_clean", "grayscale_clean", "bw_print"]
 OutputFormat = Literal["png", "pdf"]
+PdfQuality = Literal["lossless", "compact"]
 JobStatus = Literal["queued", "processing", "completed", "failed"]
 RegionAction = Literal["erase", "keep"]
 DeviceType = Literal["auto", "cpu", "cuda", "rocm", "migraphx", "dml"]
